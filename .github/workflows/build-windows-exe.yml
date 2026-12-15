@@ -1,0 +1,97 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test & Build PDFOverlayTool.exe (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies, pytest, and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+
+      - name: Run automated test suite (Windows)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: .
+        run: pytest -v
+
+      - name: Build single-file PDFOverlayTool.exe
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --distpath "." `
+            --name "PDFOverlayTool" `
+            --icon "assets\app_icon.ico" `
+            --add-data "assets;assets" `
+            --exclude-module PySide6.QtWebEngineCore `
+            --exclude-module PySide6.QtWebEngineWidgets `
+            --exclude-module PySide6.QtWebEngineQuick `
+            --exclude-module PySide6.QtQuick `
+            --exclude-module PySide6.QtQuickWidgets `
+            --exclude-module PySide6.QtQml `
+            --exclude-module PySide6.Qt3DCore `
+            --exclude-module PySide6.Qt3DRender `
+            --exclude-module PySide6.Qt3DInput `
+            --exclude-module PySide6.Qt3DLogic `
+            --exclude-module PySide6.Qt3DExtras `
+            --exclude-module PySide6.QtMultimedia `
+            --exclude-module PySide6.QtMultimediaWidgets `
+            --exclude-module PySide6.QtPdf `
+            --exclude-module PySide6.QtPdfWidgets `
+            --exclude-module PySide6.QtSql `
+            --exclude-module PySide6.QtCharts `
+            --exclude-module PySide6.QtDataVisualization `
+            --exclude-module PySide6.QtBluetooth `
+            --exclude-module PySide6.QtNfc `
+            --exclude-module PySide6.QtPositioning `
+            --exclude-module PySide6.QtSensors `
+            --exclude-module PySide6.QtSerialPort `
+            --exclude-module PySide6.QtWebSockets `
+            --exclude-module PySide6.QtTest `
+            --exclude-module onnxruntime `
+            --exclude-module networkx `
+            --exclude-module pymupdf_layout `
+            --exclude-module pymupdf4llm `
+            --exclude-module tkinter `
+            main.py
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFOverlayTool-Windows-EXE
+          path: PDFOverlayTool.exe
+          retention-days: 30
+
+      - name: Publish / Update Latest Windows Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "latest"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = "Automated single-file Windows x64 build from commit ``$shortSha``. Download **PDFOverlayTool.exe** directly and double-click to run (no Python or external dependencies required)."
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "PDFOverlayTool.exe" --clobber
+            gh release edit $tag --notes $notes --target main
+          } else {
+            gh release create $tag "PDFOverlayTool.exe" --title "PDFOverlay Latest (Windows .exe)" --notes $notes --target main
+          }

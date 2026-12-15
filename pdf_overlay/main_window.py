@@ -1,0 +1,2684 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
+
+from PySide6.QtCore import QPoint, Qt, QThread, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFontComboBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QPushButton,
+    QRadioButton,
+    QSpinBox,
+    QSplitter,
+    QStatusBar,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .canvas_view import OverlayCanvasView
+from .layer_panel import LayerPanel, _format_scale, _parse_scale_text
+from .models import DEFAULT_COLORS, DimensionItem, LayerModel, MM_PER_PT, ProjectTabState, STANDARD_SCALES, TextNoteItem
+from .page_picker_dialog import pick_pdf_pages
+from .pdf_engine import PDFDocumentManager
+from .pdf_exporter import export_layered_pdf
+from .resources import qss_url, resource_path
+from .ui_widgets import CenteredVectorButton, ChromeTabBar, FluentComboBox, FluentMenu
+
+
+class ExportWorker(QThread):
+    progress = Signal(int, int, str)
+    finished_ok = Signal(int, float, float, str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        output_path: str,
+        layers: List[LayerModel],
+        dimensions: List[DimensionItem],
+        text_notes: List[TextNoteItem],
+        doc_manager: PDFDocumentManager,
+        export_mode: str,
+        dpi: int,
+        blend_mode: str,
+        enhance_thin_lines: bool,
+        include_hidden_layers: bool,
+        export_dimensions: bool,
+    ) -> None:
+        super().__init__()
+        self.output_path = output_path
+        self.layers = layers
+        self.dimensions = dimensions
+        self.text_notes = text_notes
+        self.doc_manager = doc_manager
+        self.export_mode = export_mode
+        self.dpi = dpi
+        self.blend_mode = blend_mode
+        self.enhance_thin_lines = enhance_thin_lines
+        self.include_hidden_layers = include_hidden_layers
+        self.export_dimensions = export_dimensions
+
+    def run(self) -> None:
+        try:
+            count, w_mm, h_mm = export_layered_pdf(
+                output_path=self.output_path,
+                layers=self.layers,
+                dimensions=self.dimensions,
+                text_notes=self.text_notes,
+                doc_manager=self.doc_manager,
+                export_mode=self.export_mode,
+                dpi=self.dpi,
+                blend_mode=self.blend_mode,
+                enhance_thin_lines=self.enhance_thin_lines,
+                include_hidden_layers=self.include_hidden_layers,
+                export_dimensions=self.export_dimensions,
+                progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+            )
+            self.finished_ok.emit(count, w_mm, h_mm, self.output_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class QuickTextDialog(QDialog):
+    """PDF-XChange-style Quick Text editor: Windows fonts (default Arial), size, boundary, background fill."""
+
+    def __init__(self, note: TextNoteItem, is_new: bool = True, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add Quick Text" if is_new else "Edit Quick Text")
+        self.setModal(True)
+        self.resize(450, 395)
+
+        self._text_color = note.text_color
+        self._border_color = note.border_color
+        self._bg_color = note.bg_color
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        layout.addWidget(QLabel("<b>Text Content:</b>"))
+        self.txt_edit = QPlainTextEdit(note.text)
+        self.txt_edit.setPlaceholderText("Enter note text (multi-line supported)...")
+        self.txt_edit.setFixedHeight(78)
+        self.txt_edit.setStyleSheet(
+            "QPlainTextEdit { background: #ffffff; color: #111827; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px; }"
+        )
+        layout.addWidget(self.txt_edit)
+
+        form = QFormLayout()
+        form.setSpacing(7)
+
+        # Font row
+        font_row = QHBoxLayout()
+        self.cmb_font = QFontComboBox()
+        self.cmb_font.setCurrentFont(QFont(note.font_family or "Arial"))
+        font_row.addWidget(self.cmb_font, 1)
+
+        self.spn_size = QDoubleSpinBox()
+        self.spn_size.setRange(1.0, 72.0)
+        self.spn_size.setDecimals(1)
+        self.spn_size.setSingleStep(1.0)
+        self.spn_size.setSuffix(" pt")
+        self.spn_size.setValue(note.font_size)
+        self.spn_size.setFixedWidth(74)
+        font_row.addWidget(self.spn_size)
+        form.addRow("Font & Size:", font_row)
+
+        # Style & Text Color row
+        style_row = QHBoxLayout()
+        self.chk_bold = QCheckBox("Bold")
+        self.chk_bold.setChecked(note.bold)
+        self.chk_italic = QCheckBox("Italic")
+        self.chk_italic.setChecked(note.italic)
+        self.btn_text_col = QPushButton("Color")
+        self.btn_text_col.setFixedWidth(70)
+        self.btn_text_col.clicked.connect(self._pick_text_color)
+        style_row.addWidget(self.chk_bold)
+        style_row.addWidget(self.chk_italic)
+        style_row.addWidget(QLabel("  Text:"))
+        style_row.addWidget(self.btn_text_col)
+        style_row.addStretch()
+        form.addRow("Style:", style_row)
+
+        # Boundary (Border) row
+        border_row = QHBoxLayout()
+        self.chk_border = QCheckBox("Show Boundary")
+        self.chk_border.setChecked(note.show_border)
+        self.btn_border_col = QPushButton("Border")
+        self.btn_border_col.setFixedWidth(70)
+        self.btn_border_col.clicked.connect(self._pick_border_color)
+        self.spn_border_w = QDoubleSpinBox()
+        self.spn_border_w.setRange(0.2, 5.0)
+        self.spn_border_w.setDecimals(1)
+        self.spn_border_w.setSingleStep(0.2)
+        self.spn_border_w.setSuffix(" pt")
+        self.spn_border_w.setValue(note.border_width)
+        self.spn_border_w.setFixedWidth(68)
+        border_row.addWidget(self.chk_border)
+        border_row.addWidget(self.btn_border_col)
+        border_row.addWidget(self.spn_border_w)
+        border_row.addStretch()
+        form.addRow("Boundary:", border_row)
+
+        # Background Fill row
+        bg_row = QHBoxLayout()
+        self.chk_bg = QCheckBox("Fill Background")
+        self.chk_bg.setChecked(note.fill_background)
+        self.btn_bg_col = QPushButton("Fill")
+        self.btn_bg_col.setFixedWidth(70)
+        self.btn_bg_col.clicked.connect(self._pick_bg_color)
+        self.spn_bg_op = QSpinBox()
+        self.spn_bg_op.setRange(10, 100)
+        self.spn_bg_op.setSingleStep(10)
+        self.spn_bg_op.setSuffix("%")
+        self.spn_bg_op.setValue(note.bg_opacity)
+        self.spn_bg_op.setFixedWidth(64)
+        bg_row.addWidget(self.chk_bg)
+        bg_row.addWidget(self.btn_bg_col)
+        bg_row.addWidget(self.spn_bg_op)
+        bg_row.addStretch()
+        form.addRow("Background:", bg_row)
+
+        layout.addLayout(form)
+
+        # Live preview box
+        self.lbl_preview = QLabel("Sample Text Preview")
+        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setFixedHeight(58)
+        layout.addWidget(self.lbl_preview)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self._on_accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+        # Live update connections
+        self.txt_edit.textChanged.connect(self._refresh_preview)
+        self.cmb_font.currentFontChanged.connect(self._refresh_preview)
+        self.spn_size.valueChanged.connect(self._refresh_preview)
+        self.chk_bold.toggled.connect(self._refresh_preview)
+        self.chk_italic.toggled.connect(self._refresh_preview)
+        self.chk_border.toggled.connect(self._refresh_preview)
+        self.spn_border_w.valueChanged.connect(self._refresh_preview)
+        self.chk_bg.toggled.connect(self._refresh_preview)
+        self.spn_bg_op.valueChanged.connect(self._refresh_preview)
+
+        self._refresh_swatches()
+        self._refresh_preview()
+        self.txt_edit.setFocus()
+        self.txt_edit.selectAll()
+
+    def _style_swatch(self, btn: QPushButton, hex_col: str) -> None:
+        c = QColor(hex_col)
+        luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+        fg = "#111827" if luma > 155 else "#ffffff"
+        btn.setStyleSheet(
+            f"QPushButton {{ background: {hex_col}; color: {fg}; border: 1px solid #64748b; border-radius: 4px; font-weight: 600; }}"
+        )
+
+    def _refresh_swatches(self) -> None:
+        self._style_swatch(self.btn_text_col, self._text_color)
+        self._style_swatch(self.btn_border_col, self._border_color)
+        self._style_swatch(self.btn_bg_col, self._bg_color)
+
+    def _pick_text_color(self) -> None:
+        c = QColorDialog.getColor(QColor(self._text_color), self, "Select Text Color")
+        if c.isValid():
+            self._text_color = c.name()
+            self._refresh_swatches()
+            self._refresh_preview()
+
+    def _pick_border_color(self) -> None:
+        c = QColorDialog.getColor(QColor(self._border_color), self, "Select Boundary Color")
+        if c.isValid():
+            self._border_color = c.name()
+            self._refresh_swatches()
+            self._refresh_preview()
+
+    def _pick_bg_color(self) -> None:
+        c = QColorDialog.getColor(QColor(self._bg_color), self, "Select Background Color")
+        if c.isValid():
+            self._bg_color = c.name()
+            self._refresh_swatches()
+            self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        txt = self.txt_edit.toPlainText().strip() or "Sample Text Preview"
+        self.lbl_preview.setText(txt)
+        fam = self.cmb_font.currentFont().family()
+        disp_pt = max(8.0, min(20.0, self.spn_size.value()))
+        weight = "bold" if self.chk_bold.isChecked() else "normal"
+        style = "italic" if self.chk_italic.isChecked() else "normal"
+        bg_c = QColor(self._bg_color)
+        bg_css = (
+            f"rgba({bg_c.red()},{bg_c.green()},{bg_c.blue()},{self.spn_bg_op.value()/100.0:.2f})"
+            if self.chk_bg.isChecked()
+            else "transparent"
+        )
+        border_css = (
+            f"{max(1, int(round(self.spn_border_w.value())))}px solid {self._border_color}"
+            if self.chk_border.isChecked()
+            else "1px dashed #cbd5e1"
+        )
+        self.lbl_preview.setStyleSheet(
+            f"QLabel {{ font-family: '{fam}'; font-size: {disp_pt:.1f}pt; font-weight: {weight}; font-style: {style}; "
+            f"color: {self._text_color}; background: {bg_css}; border: {border_css}; border-radius: 3px; padding: 4px; }}"
+        )
+
+    def _on_accept(self) -> None:
+        if not self.txt_edit.toPlainText().strip():
+            QMessageBox.information(self, "Quick Text", "Please enter some text.")
+            return
+        self.accept()
+
+    def apply_to_note(self, note: TextNoteItem) -> None:
+        note.text = self.txt_edit.toPlainText().strip()
+        note.font_family = self.cmb_font.currentFont().family()
+        note.font_size = float(self.spn_size.value())
+        note.bold = self.chk_bold.isChecked()
+        note.italic = self.chk_italic.isChecked()
+        note.text_color = self._text_color
+        note.show_border = self.chk_border.isChecked()
+        note.border_color = self._border_color
+        note.border_width = float(self.spn_border_w.value())
+        note.fill_background = self.chk_bg.isChecked()
+        note.bg_color = self._bg_color
+        note.bg_opacity = int(self.spn_bg_op.value())
+
+
+class ExportOptionsDialog(QDialog):
+    """Export options modal: Raster + Layers (lightweight flattened) vs Vector + Layers."""
+
+    def __init__(
+        self,
+        layers: List[LayerModel],
+        dim_count: int,
+        note_count: int,
+        export_mode: str,
+        dpi: int,
+        blend_mode: str,
+        enhance_thin_lines: bool,
+        export_dims: bool,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export Overlay PDF — Options")
+        self.setModal(True)
+        self.resize(510, 350)
+
+        visible_layers = [l for l in layers if l.visible]
+        ref = next((l for l in layers if l.is_reference), layers[0])
+        w_mm = ref.page_width_pt * MM_PER_PT
+        h_mm = ref.page_height_pt * MM_PER_PT
+
+        extras = []
+        if dim_count:
+            extras.append(f"{dim_count} measurement(s)")
+        if note_count:
+            extras.append(f"{note_count} text note(s)")
+        extra_str = (" + " + ", ".join(extras)) if extras else ""
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        summary = QLabel(
+            f"<b>Sheet Size:</b> {w_mm:.1f} × {h_mm:.1f} mm  |  "
+            f"<b>Visible Layers:</b> {len(visible_layers)} PDF layer(s){extra_str}"
+            "<br><span style='color:#4b5563;font-size:11px;'>"
+            "All original CAD layers inside imported PDFs will be stripped and replaced with "
+            "1 clean toggleable PDF Layer (OCG) per file.</span>"
+        )
+        summary.setWordWrap(True)
+        summary.setStyleSheet(
+            "background: #eff6ff; border: 1px solid #bfdbfe; padding: 8px; border-radius: 6px; color: #1e3a8a;"
+        )
+        layout.addWidget(summary)
+
+        layout.addWidget(QLabel("<b>Select Export Mode:</b>"))
+
+        self.rad_raster = QRadioButton(
+            "Raster + Layers (Flattened Lines, Keep OCG Layers — Lightweight)"
+        )
+        self.rad_raster.setStyleSheet("font-weight: 600; color: #111827;")
+        desc_r = QLabel(
+            "   • Rasterizes & flattens all lines into 1 uniform lightweight image per PDF (16-shade Indexed PNG).\n"
+            "   • Keeps 1 toggleable PDF Layer per file in PDF-XChange Editor / Acrobat with much smaller file size."
+        )
+        desc_r.setStyleSheet("color: #4b5563; font-size: 11px;")
+
+        self.rad_vector = QRadioButton(
+            "Vector + Layers (Preserve Vector Lines + Keep OCG Layers)"
+        )
+        self.rad_vector.setStyleSheet("font-weight: 600; color: #111827;")
+        desc_v = QLabel(
+            "   • Preserves infinite-zoom vector CAD geometry while stripping source CAD layers into 1 OCG per file.\n"
+            "   • Automatically normalizes rotated pages (90°/180°/270°) to match preview orientation."
+        )
+        desc_v.setStyleSheet("color: #4b5563; font-size: 11px;")
+
+        if export_mode == "vector_ocg":
+            self.rad_vector.setChecked(True)
+        else:
+            self.rad_raster.setChecked(True)
+
+        layout.addWidget(self.rad_raster)
+        layout.addWidget(desc_r)
+        layout.addWidget(self.rad_vector)
+        layout.addWidget(desc_v)
+
+        form = QFormLayout()
+        self.cmb_dpi = FluentComboBox()
+        for d in (200, 300, 350, 400, 450):
+            self.cmb_dpi.addItem(f"{d} DPI" + (" (Recommended)" if d == 300 else ""), d)
+        idx_d = self.cmb_dpi.findData(dpi)
+        self.cmb_dpi.setCurrentIndex(idx_d if idx_d >= 0 else 1)
+        form.addRow("Raster DPI:", self.cmb_dpi)
+
+        self.cmb_blend = FluentComboBox()
+        self.cmb_blend.addItem("Multiply (Recommended for Overlays)", "multiply")
+        self.cmb_blend.addItem("Darken", "darken")
+        idx_b = self.cmb_blend.findData(blend_mode)
+        self.cmb_blend.setCurrentIndex(idx_b if idx_b >= 0 else 0)
+        form.addRow("Blend Mode:", self.cmb_blend)
+        layout.addLayout(form)
+
+        self.chk_boost = QCheckBox("Enhance thin CAD lines")
+        self.chk_boost.setChecked(enhance_thin_lines)
+        layout.addWidget(self.chk_boost)
+
+        self.chk_dims = QCheckBox("Export Dimensions & Text Notes on separate toggleable PDF Layers")
+        self.chk_dims.setChecked(export_dims)
+        layout.addWidget(self.chk_dims)
+
+        self.rad_raster.toggled.connect(lambda checked: self.cmb_dpi.setEnabled(checked))
+        self.cmb_dpi.setEnabled(self.rad_raster.isChecked())
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Choose File & Export PDF...")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def get_settings(self) -> Tuple[str, int, str, bool, bool]:
+        mode = "raster_ocg" if self.rad_raster.isChecked() else "vector_ocg"
+        return (
+            mode,
+            int(self.cmb_dpi.currentData()),
+            str(self.cmb_blend.currentData()),
+            self.chk_boost.isChecked(),
+            self.chk_dims.isChecked(),
+        )
+
+
+class CalibrateScaleDialog(QDialog):
+    """Dialog for 2-point PDF-XChange-style scale calibration."""
+
+    def __init__(
+        self,
+        measured_paper_mm: float,
+        ref_scale: float,
+        active_layer_name: str,
+        is_active_ref: bool,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Calibrate Drawing Scale (2-Point)")
+        self.setModal(True)
+        self.resize(410, 210)
+
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"Measured distance on Reference sheet: <b>{measured_paper_mm:.2f} mm</b> (paper)<br>"
+            f"At current Reference scale (1:{ref_scale:g}): <b>{measured_paper_mm * ref_scale:.1f} mm</b> (real)"
+        )
+        info.setStyleSheet("background: #f3f4f6; padding: 8px; border-radius: 5px;")
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.spn_real_mm = QDoubleSpinBox()
+        self.spn_real_mm.setRange(0.1, 10_000_000.0)
+        self.spn_real_mm.setDecimals(1)
+        self.spn_real_mm.setSuffix(" mm")
+        self.spn_real_mm.setValue(max(100.0, round(measured_paper_mm * ref_scale, 0)))
+        form.addRow("Known real-world distance:", self.spn_real_mm)
+        layout.addLayout(form)
+
+        self.rad_ref = QRadioButton("Update Reference Drawing Scale (for Dimensions & Reference 1:N)")
+        self.rad_layer = QRadioButton(f"Adjust Active Layer Fine Scale ('{active_layer_name}') to match distance")
+        if is_active_ref:
+            self.rad_ref.setChecked(True)
+            self.rad_layer.setEnabled(False)
+        else:
+            self.rad_ref.setChecked(True)
+        layout.addWidget(self.rad_ref)
+        layout.addWidget(self.rad_layer)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def get_result(self) -> Tuple[float, bool]:
+        return (self.spn_real_mm.value(), self.rad_ref.isChecked())
+
+
+class _TabStripWidget(QWidget):
+    """Google Chrome Light tab strip hosting ChromeTabBar + square centered '+' button."""
+
+    empty_double_clicked = Signal()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#dde3ec"))
+        # Draw crisp bottom hairline across strip; active Chrome tab paints over it seamlessly
+        p.setPen(QPen(QColor("#c4cedd"), 1.0))
+        p.drawLine(0, h - 1, w, h - 1)
+        p.end()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.empty_double_clicked.emit()
+        super().mouseDoubleClickEvent(event)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._app_base_title = f"PDF Architectural Drawing Overlay Tool v{__version__}"
+        self.setWindowTitle(self._app_base_title)
+        self.resize(1460, 880)
+        self.setAcceptDrops(True)
+
+        for rel in (os.path.join("assets", "app_icon.ico"), os.path.join("assets", "app_icon.png")):
+            p = resource_path(rel)
+            if os.path.exists(p):
+                self.setWindowIcon(QIcon(p))
+                break
+
+        self.doc_manager = PDFDocumentManager()
+        self._tabs: List[ProjectTabState] = []
+        self._active_tab_idx: int = -1
+        self._untitled_counter: int = 0
+        self._syncing_tab_ui: bool = False
+
+        self.layers: List[LayerModel] = []
+        self.dimensions: List[DimensionItem] = []
+        self.text_notes: List[TextNoteItem] = []
+        self.active_layer_id: Optional[str] = None
+        self._syncing_dim_ui: bool = False
+
+        # Remember last Quick Text settings for fast consecutive annotations
+        self._last_note_template = TextNoteItem(id="tpl", x_pt=0.0, y_pt=0.0, text="")
+
+        self._undo_stack: List[Tuple[Any, ...]] = []
+        self._redo_stack: List[Tuple[Any, ...]] = []
+
+        self._export_worker: Optional[ExportWorker] = None
+        self._progress_dlg: Optional[QProgressDialog] = None
+
+        self._build_ui()
+        self._build_menus()
+        self._build_primary_toolbar()
+        self._build_cad_toolbar()
+        self._apply_global_style()
+
+        # Start with 1 clean workspace tab
+        self.create_new_tab(switch_to=True)
+        self.set_status("Ready. Click '+ Add PDFs', open project(s) (.pdfovl), or drag & drop files here.")
+
+    @property
+    def active_tab(self) -> Optional[ProjectTabState]:
+        if 0 <= self._active_tab_idx < len(self._tabs):
+            return self._tabs[self._active_tab_idx]
+        return None
+
+    @property
+    def current_project_path(self) -> Optional[str]:
+        tab = self.active_tab
+        return tab.project_path if tab is not None else None
+
+    @current_project_path.setter
+    def current_project_path(self, value: Optional[str]) -> None:
+        tab = self.active_tab
+        if tab is not None:
+            tab.project_path = value
+            self._sync_tab_header(self._active_tab_idx)
+            self._update_window_title()
+
+    # --- UI Construction ---
+
+    def _build_ui(self) -> None:
+        self.layer_panel = LayerPanel()
+        self.canvas = OverlayCanvasView(self.doc_manager)
+        self.canvas.layers = self.layers
+        self.canvas.dimensions = self.dimensions
+        self.canvas.text_notes = self.text_notes
+
+        # Multi-project Google Chrome Light Tab Bar Strip (Option A)
+        self.tab_strip = _TabStripWidget()
+        self.tab_strip.setObjectName("ProjectTabStrip")
+        self.tab_strip.setFixedHeight(40)
+        self.tab_strip.empty_double_clicked.connect(lambda: self.create_new_tab(switch_to=True))
+        tab_strip_lay = QHBoxLayout(self.tab_strip)
+        tab_strip_lay.setContentsMargins(4, 6, 8, 0)
+        tab_strip_lay.setSpacing(4)
+
+        self.tab_bar = ChromeTabBar()
+        self.tab_bar.setObjectName("ProjectTabBar")
+        self.tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tab_bar.currentChanged.connect(self._on_tab_current_changed)
+        self.tab_bar.tabMoved.connect(self._on_tab_moved)
+        self.tab_bar.tab_close_requested.connect(self.close_tab)
+        self.tab_bar.customContextMenuRequested.connect(self._on_tab_context_menu)
+        tab_strip_lay.addWidget(self.tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
+
+        self.btn_new_tab = CenteredVectorButton(
+            kind="plus",
+            size=26,
+            radius=6,
+            bg="#ffffff",
+            border="#94a3b8",
+            fg="#1e293b",
+            hover_bg="#dbeafe",
+            hover_border="#2563eb",
+            hover_fg="#1d4ed8",
+            pressed_bg="#bfdbfe",
+            pressed_border="#1d4ed8",
+            pressed_fg="#1e3a8a",
+            stroke=1.75,
+        )
+        self.btn_new_tab.setObjectName("NewTabBtn")
+        self.btn_new_tab.setToolTip("New Project Tab (Ctrl+T)")
+        self.btn_new_tab.clicked.connect(lambda: self.create_new_tab(switch_to=True))
+        tab_strip_lay.addWidget(self.btn_new_tab, 0, Qt.AlignmentFlag.AlignVCenter)
+        tab_strip_lay.addStretch(1)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(self.layer_panel)
+        splitter.addWidget(self.canvas)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([385, 1075])
+
+        central = QWidget()
+        central_lay = QVBoxLayout(central)
+        central_lay.setContentsMargins(0, 0, 0, 0)
+        central_lay.setSpacing(0)
+        central_lay.addWidget(self.tab_strip, 0)
+        central_lay.addWidget(splitter, 1)
+        self.setCentralWidget(central)
+
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+
+        self.layer_panel.layer_selected.connect(self._on_layer_selected)
+        self.layer_panel.layer_changed.connect(self._on_layer_changed)
+        self.layer_panel.layer_removed.connect(self._on_layer_removed)
+        self.layer_panel.layer_repick.connect(self._on_layer_repick)
+        self.layer_panel.layer_set_ref.connect(self._on_layer_set_ref)
+        self.layer_panel.layer_fit_sheet.connect(self._on_layer_fit_sheet)
+        self.layer_panel.fit_all_checked_requested.connect(self.fit_all_checked_layers_to_ref)
+        self.layer_panel.layer_reordered.connect(self._on_layer_reordered)
+
+        self.canvas.status_message.connect(self.set_status)
+        self.canvas.layer_transformed.connect(self._on_canvas_layer_transformed)
+        self.canvas.layer_live_moved.connect(self._on_canvas_layer_live_moved)
+        self.canvas.dimensions_changed.connect(self._on_dimensions_changed)
+        self.canvas.dim_selection_changed.connect(self._on_dim_selection_changed)
+        self.canvas.text_place_requested.connect(self._on_text_place_requested)
+        self.canvas.text_edit_requested.connect(self._on_text_edit_requested)
+        self.canvas.calibration_picked.connect(self._on_calibration_picked)
+        self.canvas.tool_reset_requested.connect(self._select_pan_action)
+
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+
+    # --- Multi-Project Tab Management ---
+
+    def _update_window_title(self) -> None:
+        tab = self.active_tab
+        if tab is None:
+            self.setWindowTitle(self._app_base_title)
+            return
+        name = tab.display_name()
+        mod = " *" if tab.is_modified else ""
+        self.setWindowTitle(f"{name}{mod} — {self._app_base_title}")
+
+    def _sync_tab_header(self, idx: int) -> None:
+        if not (0 <= idx < len(self._tabs)) or idx >= self.tab_bar.count():
+            return
+        tab = self._tabs[idx]
+        name = tab.display_name()
+        shown = (name[:29] + "…") if len(name) > 32 else name
+        mod = " •" if tab.is_modified else ""
+        self.tab_bar.setTabText(idx, f"{shown}{mod}")
+        if tab.project_path:
+            tip = f"{tab.project_path}\n({len(tab.layers)} layers, {len(tab.dimensions)} dims, {len(tab.text_notes)} notes)"
+        else:
+            tip = f"{tab.untitled_name} (Unsaved project)"
+        self.tab_bar.setTabToolTip(idx, tip)
+
+    def _mark_modified(self, modified: bool = True) -> None:
+        if self._syncing_tab_ui:
+            return
+        tab = self.active_tab
+        if tab is None:
+            return
+        changed = tab.is_modified != modified
+        tab.is_modified = modified
+        if changed or modified:
+            self._sync_tab_header(self._active_tab_idx)
+            self._update_window_title()
+
+    def _find_tab_index(self, tab_id: str) -> int:
+        for i, t in enumerate(self._tabs):
+            if t.tab_id == tab_id:
+                return i
+        return -1
+
+    def _save_ui_to_active_tab(self) -> None:
+        tab = self.active_tab
+        if tab is None:
+            return
+        self.canvas.cancel_current_action()
+        tab.active_layer_id = self.active_layer_id
+        tab.selected_dim_id = self.canvas.selected_dim_id
+        tab.selected_note_id = self.canvas.selected_note_id
+        tab.zoom = self.canvas.zoom
+        tab.pan_x = self.canvas.pan_x
+        tab.pan_y = self.canvas.pan_y
+        if hasattr(self, "cmb_blend"):
+            tab.blend_mode = str(self.cmb_blend.currentData())
+            tab.enhance_thin_lines = self.chk_boost.isChecked()
+            tab.export_mode = str(self.cmb_export_mode.currentData())
+            tab.export_dpi = int(self.cmb_dpi.currentData())
+            tab.export_dims = self.chk_export_dims.isChecked()
+
+    def _bind_tab(self, idx: int) -> None:
+        if not (0 <= idx < len(self._tabs)):
+            return
+        self._active_tab_idx = idx
+        tab = self._tabs[idx]
+
+        self.layers = tab.layers
+        self.dimensions = tab.dimensions
+        self.text_notes = tab.text_notes
+        self.active_layer_id = tab.active_layer_id
+        self._undo_stack = tab.undo_stack
+        self._redo_stack = tab.redo_stack
+
+        self.canvas.layers = tab.layers
+        self.canvas.dimensions = tab.dimensions
+        self.canvas.text_notes = tab.text_notes
+        self.canvas._layer_images = tab.layer_images
+        self.canvas.active_layer_id = tab.active_layer_id
+        self.canvas.selected_dim_id = tab.selected_dim_id
+        self.canvas.selected_note_id = tab.selected_note_id
+        self.canvas.blend_mode = tab.blend_mode
+        self.canvas.enhance_thin_lines = tab.enhance_thin_lines
+        self.canvas.zoom = tab.zoom
+        self.canvas.pan_x = tab.pan_x
+        self.canvas.pan_y = tab.pan_y
+
+        self._syncing_tab_ui = True
+        try:
+            if hasattr(self, "cmb_blend"):
+                idx_b = self.cmb_blend.findData(tab.blend_mode)
+                if idx_b >= 0:
+                    self.cmb_blend.setCurrentIndex(idx_b)
+                idx_m = self.cmb_export_mode.findData(tab.export_mode)
+                if idx_m >= 0:
+                    self.cmb_export_mode.setCurrentIndex(idx_m)
+                self.cmb_dpi.setEnabled(tab.export_mode == "raster_ocg")
+                idx_d = self.cmb_dpi.findData(tab.export_dpi)
+                if idx_d >= 0:
+                    self.cmb_dpi.setCurrentIndex(idx_d)
+                self.chk_boost.setChecked(tab.enhance_thin_lines)
+                self.chk_export_dims.setChecked(tab.export_dims)
+            if hasattr(self, "btn_flip_h"):
+                self._sync_flip_buttons()
+            if hasattr(self, "act_undo"):
+                self._update_undo_actions()
+            self._on_dim_selection_changed(self.canvas.get_selected_dim())
+        finally:
+            self._syncing_tab_ui = False
+
+        # Lazily rebuild preview images for visible layers if cleared (e.g. after Preview DPI change)
+        for layer in self.layers:
+            if layer.visible and layer.id not in self.canvas._layer_images:
+                self.canvas.rebuild_layer_image(layer)
+
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.update()
+        self._sync_tab_header(idx)
+        self._update_window_title()
+
+    def create_new_tab(self, switch_to: bool = True) -> ProjectTabState:
+        if self._active_tab_idx >= 0 and switch_to:
+            self._save_ui_to_active_tab()
+
+        self._untitled_counter += 1
+        tab = ProjectTabState(
+            tab_id="TAB_" + uuid.uuid4().hex[:8],
+            untitled_name=f"Untitled {self._untitled_counter}",
+        )
+        self._tabs.append(tab)
+
+        self.tab_bar.blockSignals(True)
+        new_idx = self.tab_bar.addTab(tab.display_name())
+        self._sync_tab_header(new_idx)
+        if switch_to:
+            self.tab_bar.setCurrentIndex(new_idx)
+        self.tab_bar.blockSignals(False)
+
+        if switch_to:
+            self._bind_tab(new_idx)
+            self.set_status(f"New project tab '{tab.display_name()}' ready.")
+        return tab
+
+    def _on_tab_current_changed(self, new_idx: int) -> None:
+        if new_idx < 0 or new_idx >= len(self._tabs) or new_idx == self._active_tab_idx:
+            return
+        self._save_ui_to_active_tab()
+        self._bind_tab(new_idx)
+        tab = self._tabs[new_idx]
+        self.set_status(
+            f"Switched to '{tab.display_name()}' ({len(tab.layers)} layers, "
+            f"{len(tab.dimensions)} dims, {len(tab.text_notes)} notes)."
+        )
+
+    def _on_tab_moved(self, from_idx: int, to_idx: int) -> None:
+        if not (0 <= from_idx < len(self._tabs)) or not (0 <= to_idx < len(self._tabs)):
+            return
+        moved = self._tabs.pop(from_idx)
+        self._tabs.insert(to_idx, moved)
+        self._active_tab_idx = self.tab_bar.currentIndex()
+
+    def _switch_next_tab(self, delta: int = 1) -> None:
+        if len(self._tabs) <= 1:
+            return
+        nxt = (self._active_tab_idx + delta) % len(self._tabs)
+        self.tab_bar.setCurrentIndex(nxt)
+
+    def _close_tab_by_id(self, tab_id: str) -> None:
+        idx = self._find_tab_index(tab_id)
+        if idx >= 0:
+            self.close_tab(idx)
+
+    def _confirm_close_tab(self, idx: int) -> bool:
+        if not (0 <= idx < len(self._tabs)):
+            return True
+        tab = self._tabs[idx]
+        if not (tab.is_modified and (tab.layers or tab.dimensions or tab.text_notes)):
+            return True
+        if idx != self._active_tab_idx:
+            self.tab_bar.setCurrentIndex(idx)
+        box = QMessageBox(self)
+        box.setWindowTitle("Unsaved Project Changes")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"Save changes to <b>{tab.display_name()}</b> before closing?")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.Save)
+        res = box.exec()
+        if res == QMessageBox.StandardButton.Save:
+            return self.save_project(force_dialog=False)
+        if res == QMessageBox.StandardButton.Discard:
+            return True
+        return False
+
+    def close_tab(self, idx: Optional[int] = None) -> bool:
+        if idx is None:
+            idx = self._active_tab_idx
+        if not (0 <= idx < len(self._tabs)):
+            return True
+        if not self._confirm_close_tab(idx):
+            return False
+
+        if len(self._tabs) == 1:
+            # Keep 1 clean workspace tab open
+            tab = self._tabs[0]
+            tab.layers.clear()
+            tab.dimensions.clear()
+            tab.text_notes.clear()
+            tab.layer_images.clear()
+            tab.undo_stack.clear()
+            tab.redo_stack.clear()
+            tab.active_layer_id = None
+            tab.selected_dim_id = None
+            tab.selected_note_id = None
+            tab.project_path = None
+            tab.is_modified = False
+            self._untitled_counter = 1
+            tab.untitled_name = "Untitled 1"
+            tab.zoom = 1.0
+            tab.pan_x = 40.0
+            tab.pan_y = 40.0
+            self._bind_tab(0)
+            self._cleanup_unused_docs()
+            self.set_status("Closed project. Ready on fresh tab 'Untitled 1'.")
+            return True
+
+        closing_active = (idx == self._active_tab_idx)
+        if closing_active:
+            self.canvas.cancel_current_action()
+        else:
+            self._save_ui_to_active_tab()
+
+        removed = self._tabs.pop(idx)
+        removed.layer_images.clear()
+
+        if closing_active:
+            new_active = min(idx, len(self._tabs) - 1)
+        elif idx < self._active_tab_idx:
+            new_active = self._active_tab_idx - 1
+        else:
+            new_active = self._active_tab_idx
+
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.removeTab(idx)
+        self.tab_bar.setCurrentIndex(new_active)
+        self.tab_bar.blockSignals(False)
+
+        self._bind_tab(new_active)
+        self._cleanup_unused_docs()
+        self.set_status(f"Closed '{removed.display_name()}'.")
+        return True
+
+    def close_other_tabs(self, keep_idx: int) -> None:
+        if not (0 <= keep_idx < len(self._tabs)):
+            return
+        keep_id = self._tabs[keep_idx].tab_id
+        other_ids = [t.tab_id for t in self._tabs if t.tab_id != keep_id]
+        for tid in other_ids:
+            idx = self._find_tab_index(tid)
+            if idx >= 0:
+                if not self.close_tab(idx):
+                    break
+
+    def _on_tab_context_menu(self, pos: QPoint) -> None:
+        idx = self.tab_bar.tabAt(pos)
+        menu = FluentMenu(self)
+        act_new = menu.addAction("New Project Tab\tCtrl+T")
+        act_new.triggered.connect(lambda: self.create_new_tab(switch_to=True))
+        if idx >= 0:
+            menu.addSeparator()
+            act_save = menu.addAction("Save Project\tCtrl+S")
+            act_save.triggered.connect(lambda: (self.tab_bar.setCurrentIndex(idx), self.save_project(False)))
+            act_save_as = menu.addAction("Save Project As...")
+            act_save_as.triggered.connect(lambda: (self.tab_bar.setCurrentIndex(idx), self.save_project(True)))
+            menu.addSeparator()
+            act_close = menu.addAction("Close Tab\tCtrl+W")
+            act_close.triggered.connect(lambda: self.close_tab(idx))
+            if len(self._tabs) > 1:
+                act_close_others = menu.addAction("Close Other Tabs")
+                act_close_others.triggered.connect(lambda: self.close_other_tabs(idx))
+        menu.exec(self.tab_bar.mapToGlobal(pos))
+
+    def _cleanup_unused_docs(self) -> None:
+        active_files = {l.file_path for t in self._tabs for l in t.layers}
+        self.doc_manager.close_unused(active_files)
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+
+        # File Menu (Fluent rounded popup)
+        m_file = FluentMenu("&File", self)
+        mb.addMenu(m_file)
+        act_new_tab = QAction("New Project Tab", self)
+        act_new_tab.setShortcut(QKeySequence("Ctrl+T"))
+        act_new_tab.triggered.connect(lambda: self.create_new_tab(switch_to=True))
+        m_file.addAction(act_new_tab)
+
+        act_add = QAction("Add PDF Files to Current Tab...", self)
+        act_add.setShortcut(QKeySequence("Ctrl+O"))
+        act_add.triggered.connect(self.add_pdfs_dialog)
+        m_file.addAction(act_add)
+
+        m_file.addSeparator()
+        act_open_proj = QAction("Open Project(s) (.pdfovl)...", self)
+        act_open_proj.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act_open_proj.triggered.connect(self.open_project_dialog)
+        m_file.addAction(act_open_proj)
+
+        act_save_proj = QAction("Save Project", self)
+        act_save_proj.setShortcut(QKeySequence("Ctrl+S"))
+        act_save_proj.triggered.connect(lambda: self.save_project(force_dialog=False))
+        m_file.addAction(act_save_proj)
+
+        act_save_as = QAction("Save Project As (.pdfovl)...", self)
+        act_save_as.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        act_save_as.triggered.connect(lambda: self.save_project(force_dialog=True))
+        m_file.addAction(act_save_as)
+
+        m_file.addSeparator()
+        act_export = QAction("Export Layered PDF...", self)
+        act_export.setShortcut(QKeySequence("Ctrl+E"))
+        act_export.triggered.connect(self.export_pdf_dialog)
+        m_file.addAction(act_export)
+
+        m_file.addSeparator()
+        act_clear = QAction("Clear Current Tab", self)
+        act_clear.triggered.connect(self.clear_all)
+        m_file.addAction(act_clear)
+
+        act_close_tab = QAction("Close Current Tab", self)
+        act_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        act_close_tab.triggered.connect(lambda: self.close_tab())
+        m_file.addAction(act_close_tab)
+
+        act_next_tab = QAction("Next Project Tab", self)
+        act_next_tab.setShortcut(QKeySequence("Ctrl+Tab"))
+        act_next_tab.triggered.connect(lambda: self._switch_next_tab(1))
+        self.addAction(act_next_tab)
+
+        act_prev_tab = QAction("Previous Project Tab", self)
+        act_prev_tab.setShortcut(QKeySequence("Ctrl+Shift+Tab"))
+        act_prev_tab.triggered.connect(lambda: self._switch_next_tab(-1))
+        self.addAction(act_prev_tab)
+
+        act_exit = QAction("Exit", self)
+        act_exit.triggered.connect(self.close)
+        m_file.addAction(act_exit)
+
+        # Edit Menu
+        m_edit = FluentMenu("&Edit", self)
+        mb.addMenu(m_edit)
+        self.act_undo = QAction("Undo", self)
+        self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
+        self.act_undo.setEnabled(False)
+        self.act_undo.triggered.connect(self.undo)
+        m_edit.addAction(self.act_undo)
+
+        self.act_redo = QAction("Redo", self)
+        self.act_redo.setShortcut(QKeySequence.StandardKey.Redo)
+        self.act_redo.setEnabled(False)
+        self.act_redo.triggered.connect(self.redo)
+        m_edit.addAction(self.act_redo)
+
+        m_edit.addSeparator()
+        act_del_item = QAction("Delete Selected Measurement / Text", self)
+        act_del_item.setShortcut(QKeySequence.StandardKey.Delete)
+        act_del_item.triggered.connect(self._on_delete_key_action)
+        m_edit.addAction(act_del_item)
+
+        m_edit.addSeparator()
+        act_fit_checked = QAction("Scale-to-Fit All Checked Layers to Ref Sheet", self)
+        act_fit_checked.triggered.connect(self.fit_all_checked_layers_to_ref)
+        m_edit.addAction(act_fit_checked)
+
+        act_reset_pos = QAction("Reset Active Layer Position (dX=0, dY=0, Rot=0)", self)
+        act_reset_pos.triggered.connect(self.reset_active_layer_transform)
+        m_edit.addAction(act_reset_pos)
+
+        # View Menu
+        m_view = FluentMenu("&View", self)
+        mb.addMenu(m_view)
+        act_fit = QAction("Fit Sheet to Window", self)
+        act_fit.setShortcut(QKeySequence("F"))
+        act_fit.triggered.connect(self.canvas.fit_to_sheet)
+        m_view.addAction(act_fit)
+
+        act_100 = QAction("Zoom 100%", self)
+        act_100.setShortcut(QKeySequence("Ctrl+1"))
+        act_100.triggered.connect(self.canvas.reset_zoom_100)
+        m_view.addAction(act_100)
+
+        m_view.addSeparator()
+        prev_group = QActionGroup(self)
+        prev_group.setExclusive(True)
+        for dpi_val in (150, 200, 300):
+            act_prev = QAction(f"Preview Quality: {dpi_val} DPI", self)
+            act_prev.setCheckable(True)
+            act_prev.setChecked(dpi_val == self.canvas.preview_dpi)
+            act_prev.triggered.connect(lambda checked=False, d=dpi_val: self._set_preview_dpi(d))
+            prev_group.addAction(act_prev)
+            m_view.addAction(act_prev)
+
+        # Help Menu
+        m_help = FluentMenu("&Help", self)
+        mb.addMenu(m_help)
+        act_shortcuts = QAction("Shortcuts && Workflow Guide", self)
+        act_shortcuts.triggered.connect(self.show_help_dialog)
+        m_help.addAction(act_shortcuts)
+
+        m_help.addSeparator()
+        act_about = QAction("About PDF Overlay Tool...", self)
+        act_about.triggered.connect(self.show_about_dialog)
+        m_help.addAction(act_about)
+
+    def _make_toggle_pill(
+        self, text: str, checked: bool, tip: str, slot, obj_name: str = "TogglePill"
+    ) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName(obj_name)
+        btn.setCheckable(True)
+        btn.setChecked(checked)
+        btn.setToolTip(tip)
+        btn.toggled.connect(slot)
+        return btn
+
+    def _build_primary_toolbar(self) -> None:
+        tb = QToolBar("Main Toolbar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+
+        btn_add = QPushButton("+ Add PDFs")
+        btn_add.setObjectName("PrimaryBtn")
+        btn_add.clicked.connect(self.add_pdfs_dialog)
+        tb.addWidget(btn_add)
+
+        btn_open_proj = QPushButton("Open")
+        btn_open_proj.setToolTip("Open saved Overlay Project(s) (.pdfovl) in tabs (Ctrl+Shift+O)")
+        btn_open_proj.clicked.connect(self.open_project_dialog)
+        tb.addWidget(btn_open_proj)
+
+        btn_save_proj = QPushButton("Save")
+        btn_save_proj.setToolTip("Save current Overlay Project (.pdfovl) (Ctrl+S)")
+        btn_save_proj.clicked.connect(lambda: self.save_project(force_dialog=False))
+        tb.addWidget(btn_save_proj)
+
+        btn_clear = QPushButton("Clear")
+        btn_clear.setToolTip("Clear all PDF layers, measurements, and text notes in the current tab")
+        btn_clear.clicked.connect(self.clear_all)
+        tb.addWidget(btn_clear)
+
+        tb.addSeparator()
+
+        tb.addWidget(QLabel(" Export: "))
+        self.cmb_export_mode = FluentComboBox()
+        self.cmb_export_mode.addItem("Raster (Light)", "raster_ocg")
+        self.cmb_export_mode.addItem("Vector + Layers", "vector_ocg")
+        self.cmb_export_mode.setFixedWidth(148)
+        self.cmb_export_mode.setToolTip(
+            "Both modes strip original CAD layers and create 1 toggleable PDF Layer (OCG) per file:\n"
+            "• Raster (Light): flattens lines into lightweight 16-shade Indexed PNG + Multiply/Darken.\n"
+            "• Vector + Layers: preserves crisp infinite-zoom vector lines."
+        )
+        self.cmb_export_mode.currentIndexChanged.connect(self._on_export_mode_changed)
+        tb.addWidget(self.cmb_export_mode)
+
+        tb.addWidget(QLabel(" DPI: "))
+        self.cmb_dpi = FluentComboBox()
+        for d in (200, 300, 350, 400, 450):
+            self.cmb_dpi.addItem(f"{d}", d)
+        self.cmb_dpi.setCurrentIndex(1)
+        self.cmb_dpi.setFixedWidth(76)
+        tb.addWidget(self.cmb_dpi)
+
+        tb.addWidget(QLabel(" Blend: "))
+        self.cmb_blend = FluentComboBox()
+        self.cmb_blend.addItem("Multiply", "multiply")
+        self.cmb_blend.addItem("Darken", "darken")
+        self.cmb_blend.setFixedWidth(112)
+        self.cmb_blend.currentIndexChanged.connect(self._on_blend_changed)
+        tb.addWidget(self.cmb_blend)
+
+        self.chk_boost = self._make_toggle_pill(
+            "Thin Lines", True, "Enhance thin CAD lines (On/Off)", self._on_boost_changed
+        )
+        tb.addWidget(self.chk_boost)
+
+        self.chk_export_dims = self._make_toggle_pill(
+            "Export Dims",
+            True,
+            "Export measurements & text notes onto separate toggleable PDF layers (On/Off)",
+            lambda _v: None,
+        )
+        tb.addWidget(self.chk_export_dims)
+
+        tb.addSeparator()
+
+        btn_fit = QPushButton("Zoom Fit (F)")
+        btn_fit.setToolTip("Zoom canvas to fit the Reference sheet in window (Shortcut: F)")
+        btn_fit.clicked.connect(self.canvas.fit_to_sheet)
+        tb.addWidget(btn_fit)
+
+        self.btn_export = QPushButton("Save Overlay PDF")
+        self.btn_export.setObjectName("SuccessBtn")
+        self.btn_export.clicked.connect(self.export_pdf_dialog)
+        tb.addWidget(self.btn_export)
+
+        tb.addSeparator()
+
+        self.chk_osnap = self._make_toggle_pill(
+            "OSNAP",
+            True,
+            "Toggle Vector & 4-Corner Sheet Object Snap (On/Off)",
+            lambda v: setattr(self.canvas, "osnap_enabled", v),
+            obj_name="OsnapPill",
+        )
+        tb.addWidget(self.chk_osnap)
+
+        self.chk_snap_int = self._make_toggle_pill(
+            "INT", True, "Snap to Grid / Line Intersections (On/Off)", lambda v: setattr(self.canvas, "snap_int", v)
+        )
+        tb.addWidget(self.chk_snap_int)
+
+        self.chk_snap_end = self._make_toggle_pill(
+            "END", True, "Snap to Line & Sheet Corner Endpoints (On/Off)", lambda v: setattr(self.canvas, "snap_end", v)
+        )
+        tb.addWidget(self.chk_snap_end)
+
+        self.chk_snap_mid = self._make_toggle_pill(
+            "MID", True, "Snap to Line Midpoints (On/Off)", lambda v: setattr(self.canvas, "snap_mid", v)
+        )
+        tb.addWidget(self.chk_snap_mid)
+
+        self.chk_snap_axis = self._make_toggle_pill(
+            "AXIS", True, "Snap onto Axis / Sheet Edge Lines (On/Off)", lambda v: setattr(self.canvas, "snap_axis", v)
+        )
+        tb.addWidget(self.chk_snap_axis)
+
+    def _build_cad_toolbar(self) -> None:
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        tb = QToolBar("Align & Measurement Toolbar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+
+        self.tool_group = QActionGroup(self)
+        self.tool_group.setExclusive(True)
+        self._tool_actions: Dict[str, QAction] = {}
+
+        def add_tool(key: str, text: str, shortcut: str, tip: str, checked: bool = False) -> QAction:
+            act = QAction(text, self)
+            act.setCheckable(True)
+            act.setChecked(checked)
+            if shortcut:
+                act.setShortcut(QKeySequence(shortcut))
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _c=False, k=key: self._activate_tool(k))
+            self.tool_group.addAction(act)
+            tb.addAction(act)
+            self._tool_actions[key] = act
+            return act
+
+        add_tool("pan", "Select (V)", "V", "Select / Pan (V): Pan canvas, select & drag measurements or text notes (Del to delete, Alt+Drag moves layer)", checked=True)
+        add_tool("drag_layer", "Move (M)", "M", "Move Layer (M): Drag active layer directly with mouse (or use Arrow keys)")
+
+        tb.addSeparator()
+        add_tool("align_1pt", "1-Pt (1)", "1", "1-Point Align (1): Click point on active layer → target point on reference")
+        add_tool("align_axis_x", "Axis X (X)", "X", "Align Vertical Grid Axis (X): Horizontal shift dX only")
+        add_tool("align_axis_y", "Axis Y (Y)", "Y", "Align Horizontal Grid Axis (Y): Vertical shift dY only")
+        add_tool("align_2pt", "2-Pt (2)", "2", "2-Point Align (2): Click 2 source points → 2 target points (aligns Position + Rotation)")
+
+        tb.addSeparator()
+
+        # Dedicated Rotate & Flip zone (operates on Active Moving Layer around its visual center)
+        btn_rot_ccw = QPushButton("↺ 90°")
+        btn_rot_ccw.setToolTip("Rotate active layer 90° Counter-Clockwise")
+        btn_rot_ccw.clicked.connect(lambda: self.rotate_active_layer_90(-90.0))
+        tb.addWidget(btn_rot_ccw)
+
+        btn_rot_cw = QPushButton("↻ 90°")
+        btn_rot_cw.setToolTip("Rotate active layer 90° Clockwise")
+        btn_rot_cw.clicked.connect(lambda: self.rotate_active_layer_90(90.0))
+        tb.addWidget(btn_rot_cw)
+
+        self.btn_flip_h = QPushButton("⇄ Flip H")
+        self.btn_flip_h.setObjectName("TogglePill")
+        self.btn_flip_h.setCheckable(True)
+        self.btn_flip_h.setToolTip("Flip active layer Horizontally (Mirror Left ↔ Right)")
+        self.btn_flip_h.clicked.connect(self.toggle_active_layer_flip_h)
+        tb.addWidget(self.btn_flip_h)
+
+        self.btn_flip_v = QPushButton("⇅ Flip V")
+        self.btn_flip_v.setObjectName("TogglePill")
+        self.btn_flip_v.setCheckable(True)
+        self.btn_flip_v.setToolTip("Flip active layer Vertically (Mirror Top ↕ Bottom)")
+        self.btn_flip_v.clicked.connect(self.toggle_active_layer_flip_v)
+        tb.addWidget(self.btn_flip_v)
+
+        tb.addSeparator()
+        add_tool("dim_distance", "Dim (D)", "D", "Distance Dimension (D): Click P1 → P2 (Shift=Ortho) → Offset")
+        add_tool("dim_perimeter", "Perim (P)", "P", "Perimeter Polyline (P): Click vertices, Right-click/Enter to finish")
+        add_tool("dim_area", "Area (A)", "A", "Polygon Area (A): Click corners, Right-click/Enter to close")
+        add_tool("add_text", "Text (T)", "T", "Add Quick Text Note (T): Click on drawing to place text (font, size, boundary, background)")
+        add_tool("calibrate_scale", "Calib (C)", "C", "Calibrate Scale (C): Click 2 known points and enter real distance in mm")
+
+        tb.addSeparator()
+
+        tb.addWidget(QLabel(" Scale:"))
+        self.cmb_dim_scale = FluentComboBox()
+        self.cmb_dim_scale.setEditable(True)
+        self.cmb_dim_scale.setFixedWidth(92)
+        self.cmb_dim_scale.setToolTip(
+            "Measurement scale for Distance, Perimeter & Area (e.g. 1:100 displays 15mm paper as 1500 mm)."
+        )
+        self.cmb_dim_scale.addItem("Auto", None)
+        for s in STANDARD_SCALES:
+            self.cmb_dim_scale.addItem(_format_scale(s), s)
+        self.cmb_dim_scale.setCurrentIndex(0)
+        self.cmb_dim_scale.currentTextChanged.connect(self._on_dim_scale_changed)
+        tb.addWidget(self.cmb_dim_scale)
+
+        self.cmb_dim_unit = FluentComboBox()
+        self.cmb_dim_unit.addItems(["mm", "cm", "m"])
+        self.cmb_dim_unit.setFixedWidth(80)
+        self.cmb_dim_unit.setToolTip("Measurement unit")
+        self.cmb_dim_unit.currentTextChanged.connect(self._on_dim_style_changed)
+        tb.addWidget(self.cmb_dim_unit)
+
+        self.cmb_dim_tick = FluentComboBox()
+        self.cmb_dim_tick.addItem("Tick /", "tick")
+        self.cmb_dim_tick.addItem("Arrow ↔", "arrow")
+        self.cmb_dim_tick.setFixedWidth(104)
+        self.cmb_dim_tick.setToolTip("Dimension endpoint style")
+        self.cmb_dim_tick.currentIndexChanged.connect(self._on_dim_style_changed)
+        tb.addWidget(self.cmb_dim_tick)
+
+        tb.addWidget(QLabel(" Text Size:"))
+        self.spn_dim_fs = QDoubleSpinBox()
+        self.spn_dim_fs.setRange(1.0, 36.0)
+        self.spn_dim_fs.setDecimals(1)
+        self.spn_dim_fs.setSingleStep(0.5)
+        self.spn_dim_fs.setValue(4.0)
+        self.spn_dim_fs.setSuffix("pt")
+        self.spn_dim_fs.setFixedWidth(70)
+        self.spn_dim_fs.setToolTip("Measurement text size (down to 1.0 pt)")
+        self.spn_dim_fs.valueChanged.connect(self._on_dim_style_changed)
+        tb.addWidget(self.spn_dim_fs)
+
+        tb.addWidget(QLabel(" Line Weight:"))
+        self.spn_dim_lw = QDoubleSpinBox()
+        self.spn_dim_lw.setRange(0.2, 5.0)
+        self.spn_dim_lw.setDecimals(1)
+        self.spn_dim_lw.setSingleStep(0.2)
+        self.spn_dim_lw.setValue(0.5)
+        self.spn_dim_lw.setSuffix("pt")
+        self.spn_dim_lw.setFixedWidth(68)
+        self.spn_dim_lw.setToolTip("Measurement line weight (0.2 pt – 5.0 pt, scales arrows/ticks automatically)")
+        self.spn_dim_lw.valueChanged.connect(self._on_dim_style_changed)
+        tb.addWidget(self.spn_dim_lw)
+
+        self.btn_dim_color = QPushButton()
+        self.btn_dim_color.setFixedSize(24, 24)
+        self.btn_dim_color.setToolTip("Measurement color")
+        self._update_dim_color_btn()
+        self.btn_dim_color.clicked.connect(self._pick_dim_color)
+        tb.addWidget(self.btn_dim_color)
+
+        btn_clr_dims = QPushButton("Clear All")
+        btn_clr_dims.setToolTip("Clear all measurements and text notes (press Delete key to remove selected item)")
+        btn_clr_dims.clicked.connect(self.clear_annotations)
+        tb.addWidget(btn_clr_dims)
+
+    def _apply_global_style(self) -> None:
+        down_icon = qss_url(os.path.join("assets", "chevron_down.png"))
+        up_icon = qss_url(os.path.join("assets", "chevron_up.png"))
+        self.setStyleSheet(
+            f"""
+            QMainWindow, QDialog {{
+                background: #f3f4f6;
+                color: #111827;
+            }}
+            QWidget {{
+                color: #111827;
+            }}
+            QMenuBar {{
+                background: #f8fafc;
+                color: #111827;
+                border-bottom: 1px solid #d1d5db;
+            }}
+            QMenuBar::item {{
+                background: transparent;
+                color: #111827;
+                padding: 4px 8px;
+            }}
+            QMenuBar::item:selected {{
+                background: #dbeafe;
+                color: #1d4ed8;
+            }}
+            QMenu {{
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #cbd5e1;
+                padding: 4px 0;
+            }}
+            QMenu::item {{
+                padding: 5px 24px 5px 12px;
+                color: #111827;
+            }}
+            QMenu::item:selected {{
+                background: #2563eb;
+                color: #ffffff;
+            }}
+            QMenu::item:disabled {{
+                color: #9ca3af;
+            }}
+            QToolBar {{
+                background: #ffffff;
+                color: #111827;
+                border-bottom: 1px solid #d1d5db;
+                spacing: 4px;
+                padding: 4px 8px;
+            }}
+            QToolBar::separator {{
+                background: #e2e8f0;
+                width: 1px;
+                margin: 3px 5px;
+            }}
+            QLabel, QCheckBox, QRadioButton {{
+                color: #111827;
+                background: transparent;
+                font-size: 12px;
+            }}
+            QStatusBar {{
+                background: #f8fafc;
+                color: #1f2937;
+                border-top: 1px solid #d1d5db;
+            }}
+            QScrollArea {{
+                background: #f3f4f6;
+            }}
+            QPushButton {{
+                height: 24px;
+                padding: 0 9px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #ffffff;
+                color: #111827;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background: #f1f5f9;
+                border-color: #94a3b8;
+            }}
+            QPushButton:pressed {{
+                background: #e2e8f0;
+            }}
+            QPushButton:disabled {{
+                color: #9ca3af;
+                background: #f8fafc;
+                border-color: #e2e8f0;
+            }}
+            QPushButton#PrimaryBtn {{
+                background: #2563eb; color: #ffffff; border-color: #2563eb; font-weight: 600;
+            }}
+            QPushButton#PrimaryBtn:hover {{ background: #1d4ed8; border-color: #1d4ed8; }}
+            QPushButton#SuccessBtn {{
+                background: #16a34a; color: #ffffff; border-color: #16a34a; font-weight: 600;
+            }}
+            QPushButton#SuccessBtn:hover {{ background: #15803d; border-color: #15803d; }}
+            QPushButton#TogglePill {{
+                height: 24px;
+                padding: 0 8px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #f8fafc;
+                color: #64748b;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#TogglePill:hover {{
+                background: #f1f5f9;
+                color: #111827;
+            }}
+            QPushButton#TogglePill:checked {{
+                background: #dbeafe;
+                border: 1px solid #2563eb;
+                color: #1d4ed8;
+                font-weight: 600;
+            }}
+            QPushButton#OsnapPill {{
+                height: 24px;
+                padding: 0 8px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #f8fafc;
+                color: #64748b;
+                font-size: 11.5px;
+                font-weight: 700;
+            }}
+            QPushButton#OsnapPill:checked {{
+                background: #dcfce7;
+                border: 1px solid #16a34a;
+                color: #15803d;
+                font-weight: 700;
+            }}
+            QToolButton {{
+                height: 24px;
+                padding: 0 6px;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                background: transparent;
+                color: #111827;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QToolButton:hover {{
+                background: #f1f5f9;
+                border-color: #cbd5e1;
+            }}
+            QToolButton:checked {{
+                background: #dbeafe;
+                border: 1px solid #2563eb;
+                color: #1d4ed8;
+                font-weight: 700;
+            }}
+            /* Uniform unbroken rounded outer border with high-contrast nested inner pill button */
+            QComboBox {{
+                combobox-popup: 0;
+                height: 24px;
+                padding: 0 24px 0 7px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #ffffff;
+                color: #111827;
+                font-size: 12px;
+            }}
+            QComboBox:hover {{
+                border-color: #94a3b8;
+            }}
+            QComboBox:focus {{
+                border: 1.5px solid #2563eb;
+            }}
+            QComboBox:disabled {{
+                background: #f1f5f9;
+                color: #94a3b8;
+                border-color: #e2e8f0;
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
+                width: 18px;
+                height: 18px;
+                margin: 2px 2px 2px 0px;
+                border: 1px solid #b8c4d6;
+                border-radius: 4px;
+                background: #dbe3ef;
+            }}
+            QComboBox::drop-down:hover {{
+                background: #c4d1e5;
+                border-color: #94a3b8;
+            }}
+            QComboBox::drop-down:on {{
+                background: #bfdbfe;
+                border-color: #2563eb;
+            }}
+            QComboBox::drop-down:disabled {{
+                background: #e9eef5;
+                border-color: #dce3ed;
+            }}
+            QComboBox::down-arrow {{
+                image: url("{down_icon}");
+                width: 9px;
+                height: 9px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: #ffffff;
+                color: #111827;
+                selection-background-color: #2563eb;
+                selection-color: #ffffff;
+                border: 1px solid #cbd5e1;
+                border-radius: 4px;
+                outline: none;
+            }}
+            QSpinBox, QDoubleSpinBox {{
+                height: 24px;
+                padding: 0 20px 0 5px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #ffffff;
+                color: #111827;
+                selection-background-color: #2563eb;
+                selection-color: #ffffff;
+                font-size: 12px;
+            }}
+            QSpinBox:hover, QDoubleSpinBox:hover {{
+                border-color: #94a3b8;
+            }}
+            QSpinBox:focus, QDoubleSpinBox:focus {{
+                border: 1.5px solid #2563eb;
+            }}
+            QSpinBox:disabled, QDoubleSpinBox:disabled {{
+                background: #f1f5f9;
+                color: #94a3b8;
+                border-color: #e2e8f0;
+            }}
+            QSpinBox::up-button, QDoubleSpinBox::up-button {{
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 15px;
+                margin: 2px 2px 0px 0px;
+                border: 1px solid #b8c4d6;
+                border-top-left-radius: 3px;
+                border-top-right-radius: 3px;
+                background: #dbe3ef;
+            }}
+            QSpinBox::down-button, QDoubleSpinBox::down-button {{
+                subcontrol-origin: padding;
+                subcontrol-position: bottom right;
+                width: 15px;
+                margin: 0px 2px 2px 0px;
+                border: 1px solid #b8c4d6;
+                border-bottom-left-radius: 3px;
+                border-bottom-right-radius: 3px;
+                background: #dbe3ef;
+            }}
+            QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+            QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+                background: #c4d1e5;
+                border-color: #94a3b8;
+            }}
+            QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
+            QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {{
+                background: #bfdbfe;
+                border-color: #2563eb;
+            }}
+            QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
+            QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {{
+                background: #e9eef5;
+                border-color: #dce3ed;
+            }}
+            QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+                image: url("{up_icon}");
+                width: 7px;
+                height: 7px;
+            }}
+            QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+                image: url("{down_icon}");
+                width: 7px;
+                height: 7px;
+            }}
+            QLineEdit {{
+                padding: 2px 5px;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                background: #ffffff;
+                color: #111827;
+                selection-background-color: #2563eb;
+                selection-color: #ffffff;
+                font-size: 12px;
+            }}
+            """
+        )
+
+    def set_status(self, msg: str) -> None:
+        self.status_bar.showMessage(msg)
+
+    # --- Drag & Drop PDFs & Projects ---
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                lo = url.toLocalFile().lower()
+                if lo.endswith((".pdf", ".pdfovl")):
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        projects: List[str] = []
+        pdfs: List[str] = []
+        for url in event.mimeData().urls():
+            fp = url.toLocalFile()
+            lo = fp.lower()
+            if lo.endswith(".pdfovl"):
+                projects.append(fp)
+            elif lo.endswith(".pdf"):
+                pdfs.append(fp)
+        for p in projects:
+            self.open_project_file(p)
+        if pdfs:
+            self.load_pdf_files(pdfs)
+
+    # --- Loading PDFs ---
+
+    def add_pdfs_dialog(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select Architectural PDF Drawings", "", "PDF Files (*.pdf)"
+        )
+        if files:
+            self.load_pdf_files(files)
+
+    def load_pdf_files(self, file_paths: List[str]) -> None:
+        was_empty = len(self.layers) == 0
+        added = 0
+        for fpath in file_paths:
+            try:
+                doc = self.doc_manager.open_document(fpath)
+                page_count = len(doc)
+                if page_count == 0:
+                    continue
+
+                pages_to_add = [0]
+                if page_count > 1:
+                    self.set_status(f"Select page(s) for {os.path.basename(fpath)}...")
+                    picked = pick_pdf_pages(
+                        self.doc_manager, fpath, single_select=False, initial_page=0, parent=self
+                    )
+                    if not picked:
+                        continue
+                    pages_to_add = picked
+
+                base_name = os.path.basename(fpath)
+                stem = os.path.splitext(base_name)[0]
+
+                for p_idx in pages_to_add:
+                    w_pt, h_pt = self.doc_manager.get_page_size(fpath, p_idx)
+                    is_ref = len(self.layers) == 0
+                    color = DEFAULT_COLORS[len(self.layers) % len(DEFAULT_COLORS)]
+                    layer_name = f"{stem} [P.{p_idx + 1}]" if page_count > 1 else stem
+
+                    ref_scale = self.canvas.get_ref_scale() if self.layers else 100.0
+                    layer = LayerModel(
+                        id="L_" + uuid.uuid4().hex[:8],
+                        file_path=fpath,
+                        base_name=base_name,
+                        layer_name=layer_name,
+                        page_num=p_idx,
+                        page_count=page_count,
+                        page_width_pt=w_pt,
+                        page_height_pt=h_pt,
+                        visible=True,
+                        is_reference=is_ref,
+                        color=color,
+                        drawing_scale=ref_scale,
+                    )
+                    self.layers.append(layer)
+                    self.active_layer_id = layer.id
+                    self.set_status(f"Loading & indexing vectors: {layer.layer_name}...")
+                    QApplication.processEvents()
+                    self.canvas.rebuild_layer_image(layer)
+                    added += 1
+            except Exception as exc:
+                QMessageBox.warning(self, "Error Opening PDF", f"Could not open:\n{fpath}\n\n{exc}")
+
+        if added > 0:
+            self.canvas.active_layer_id = self.active_layer_id
+            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            if was_empty:
+                self.canvas.fit_to_sheet()
+            else:
+                self.canvas.update()
+            self._mark_modified(True)
+            self._sync_tab_header(self._active_tab_idx)
+            self.set_status(
+                f"Loaded {added} layer(s). Total: {len(self.layers)} layer(s). Vector OSNAP ready."
+            )
+
+    # --- Layer panel actions ---
+
+    def _find_layer(self, layer_id: str) -> Optional[LayerModel]:
+        return next((l for l in self.layers if l.id == layer_id), None)
+
+    def _sync_flip_buttons(self) -> None:
+        active = self.canvas.get_active_layer()
+        self.btn_flip_h.setChecked(bool(active and active.flip_h))
+        self.btn_flip_v.setChecked(bool(active and active.flip_v))
+
+    def _on_layer_selected(self, layer_id: str) -> None:
+        self.active_layer_id = layer_id
+        self.canvas.active_layer_id = layer_id
+        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self._sync_flip_buttons()
+        self.canvas.update()
+
+    def rotate_active_layer_90(self, delta_deg: float) -> None:
+        layer = self.canvas.get_active_layer()
+        if layer is None:
+            return
+        if layer.locked:
+            self.set_status(f"Layer '{layer.layer_name}' is LOCKED. Unlock to rotate.")
+            return
+        ref_scale = self.canvas.get_ref_scale()
+        old_snap = layer.transform_snapshot()
+        # Keep visual center fixed while rotating ±90° so drawing stays right in place!
+        cx, cy = layer.local_to_sheet(layer.page_width_pt * 0.5, layer.page_height_pt * 0.5, ref_scale)
+        new_rot = (layer.rotation_deg + delta_deg) % 360.0
+        if new_rot > 180.0:
+            new_rot -= 360.0
+        layer.rotation_deg = round(new_rot, 2)
+        nx, ny = layer.local_to_sheet(layer.page_width_pt * 0.5, layer.page_height_pt * 0.5, ref_scale)
+        layer.dx_mm = round(layer.dx_mm + (cx - nx) * MM_PER_PT, 2)
+        layer.dy_mm = round(layer.dy_mm + (cy - ny) * MM_PER_PT, 2)
+        self._on_canvas_layer_transformed(layer.id, old_snap)
+        self.canvas.update()
+        direction = "Clockwise" if delta_deg > 0 else "Counter-Clockwise"
+        self.set_status(f"Rotated '{layer.layer_name}' 90° {direction} (∠ = {layer.rotation_deg:.1f}°).")
+
+    def toggle_active_layer_flip_h(self) -> None:
+        layer = self.canvas.get_active_layer()
+        if layer is None:
+            self._sync_flip_buttons()
+            return
+        if layer.locked:
+            self._sync_flip_buttons()
+            self.set_status(f"Layer '{layer.layer_name}' is LOCKED. Unlock to flip.")
+            return
+        old_snap = layer.transform_snapshot()
+        layer.flip_h = not layer.flip_h
+        self._on_canvas_layer_transformed(layer.id, old_snap)
+        self._sync_flip_buttons()
+        self.canvas.update()
+        self.set_status(f"Flipped '{layer.layer_name}' Horizontally ({'ON' if layer.flip_h else 'OFF'}).")
+
+    def toggle_active_layer_flip_v(self) -> None:
+        layer = self.canvas.get_active_layer()
+        if layer is None:
+            self._sync_flip_buttons()
+            return
+        if layer.locked:
+            self._sync_flip_buttons()
+            self.set_status(f"Layer '{layer.layer_name}' is LOCKED. Unlock to flip.")
+            return
+        old_snap = layer.transform_snapshot()
+        layer.flip_v = not layer.flip_v
+        self._on_canvas_layer_transformed(layer.id, old_snap)
+        self._sync_flip_buttons()
+        self.canvas.update()
+        self.set_status(f"Flipped '{layer.layer_name}' Vertically ({'ON' if layer.flip_v else 'OFF'}).")
+
+    def _on_layer_changed(self, layer_id: str, needs_recolor: bool) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        if needs_recolor or (layer.visible and layer.id not in self.canvas._layer_images):
+            self.canvas.rebuild_layer_image(layer)
+        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.canvas.update()
+        self._mark_modified(True)
+
+    def _on_layer_removed(self, layer_id: str) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        was_ref = layer.is_reference
+        self.layers[:] = [l for l in self.layers if l.id != layer_id]
+        self.canvas.remove_layer_image(layer_id)
+
+        if was_ref and self.layers:
+            self.layers[0].is_reference = True
+        if self.active_layer_id == layer_id:
+            self.active_layer_id = self.layers[-1].id if self.layers else None
+            self.canvas.active_layer_id = self.active_layer_id
+
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.update()
+        self._cleanup_unused_docs()
+        self._mark_modified(bool(self.layers or self.dimensions or self.text_notes or self.current_project_path))
+        self.set_status(f"Removed layer '{layer.layer_name}'.")
+
+    def _on_layer_repick(self, layer_id: str) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        picked = pick_pdf_pages(
+            self.doc_manager,
+            layer.file_path,
+            single_select=True,
+            initial_page=layer.page_num,
+            parent=self,
+        )
+        if picked:
+            p_idx = picked[0]
+            w_pt, h_pt = self.doc_manager.get_page_size(layer.file_path, p_idx)
+            layer.page_num = p_idx
+            layer.page_width_pt = w_pt
+            layer.page_height_pt = h_pt
+            stem = os.path.splitext(layer.base_name)[0]
+            layer.layer_name = f"{stem} [P.{p_idx + 1}]"
+            self.canvas.rebuild_layer_image(layer)
+            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            self.canvas.update()
+            self._mark_modified(True)
+
+    def _on_layer_set_ref(self, layer_id: str) -> None:
+        for l in self.layers:
+            l.is_reference = (l.id == layer_id)
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.fit_to_sheet()
+        self._mark_modified(True)
+        ref = self.canvas.get_ref_layer()
+        if ref:
+            self.set_status(
+                f"Reference sheet set to '{ref.layer_name}' "
+                f"({ref.page_width_pt * MM_PER_PT:.0f}×{ref.page_height_pt * MM_PER_PT:.0f} mm, 1:{ref.drawing_scale:g})."
+            )
+
+    def _fit_single_layer_to_ref(self, layer: LayerModel, ref: LayerModel) -> None:
+        """Align & scale-to-fit a single layer cleanly onto the Reference sheet."""
+        if layer.id == ref.id:
+            layer.dx_mm = 0.0
+            layer.dy_mm = 0.0
+            layer.rotation_deg = 0.0
+            layer.flip_h = False
+            layer.flip_v = False
+            layer.manual_scale_pct = 100.0
+            return
+
+        ref_w, ref_h = ref.page_width_pt, ref.page_height_pt
+        lw, lh = max(1.0, layer.page_width_pt), max(1.0, layer.page_height_pt)
+        target_eff = min(ref_w / lw, ref_h / lh)
+
+        # Back-calculate manual_scale_pct so effective_scale == target_eff cleanly
+        base_ratio = max(1e-9, layer.drawing_scale / max(1e-9, ref.drawing_scale))
+        layer.manual_scale_pct = round((target_eff / base_ratio) * 100.0, 4)
+        layer.rotation_deg = 0.0
+        layer.flip_h = False
+        layer.flip_v = False
+        # Center within Reference sheet (for identical aspect ratio sheets -> exact 0.00, 0.00!)
+        layer.dx_mm = round(((ref_w - lw * target_eff) * 0.5) * MM_PER_PT, 2)
+        layer.dy_mm = round(((ref_h - lh * target_eff) * 0.5) * MM_PER_PT, 2)
+
+    def _on_layer_fit_sheet(self, layer_id: str) -> None:
+        layer = self._find_layer(layer_id)
+        ref = self.canvas.get_ref_layer()
+        if layer is None or ref is None:
+            return
+        old_snap = layer.transform_snapshot()
+        self._fit_single_layer_to_ref(layer, ref)
+        self._on_canvas_layer_transformed(layer.id, old_snap)
+        self.canvas.update()
+        self.set_status(
+            f"Scale-to-Fit '{layer.layer_name}' onto Reference sheet '{ref.layer_name}' "
+            f"(dX={layer.dx_mm:.2f} mm, dY={layer.dy_mm:.2f} mm)."
+        )
+
+    def fit_all_checked_layers_to_ref(self) -> None:
+        ref = self.canvas.get_ref_layer()
+        if ref is None:
+            return
+        checked = [l for l in self.layers if l.visible]
+        if not checked:
+            QMessageBox.information(self, "Fit Checked Layers", "Please check at least 1 layer first.")
+            return
+        moved = 0
+        skipped_locked = 0
+        for layer in checked:
+            if layer.locked:
+                skipped_locked += 1
+                continue
+            self._fit_single_layer_to_ref(layer, ref)
+            moved += 1
+        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.canvas.fit_to_sheet()
+        if moved > 0:
+            self._mark_modified(True)
+        msg = f"Aligned & scaled {moved} checked layer(s) to fit Reference sheet '{ref.layer_name}'."
+        if skipped_locked:
+            msg += f" ({skipped_locked} locked layer(s) kept untouched.)"
+        self.set_status(msg)
+
+    def _on_layer_reordered(self, layer_id: str, delta: int) -> None:
+        idx = next((i for i, l in enumerate(self.layers) if l.id == layer_id), -1)
+        new_idx = idx + delta
+        if idx < 0 or not (0 <= new_idx < len(self.layers)):
+            return
+        self.layers[idx], self.layers[new_idx] = self.layers[new_idx], self.layers[idx]
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.update()
+        self._mark_modified(True)
+
+    # --- Quick Text Handlers ---
+
+    def _on_text_place_requested(self, sx: float, sy: float) -> None:
+        tpl = self._last_note_template
+        new_note = TextNoteItem(
+            id="T_" + uuid.uuid4().hex[:8],
+            x_pt=sx,
+            y_pt=sy,
+            text="",
+            font_family=tpl.font_family,
+            font_size=tpl.font_size,
+            bold=tpl.bold,
+            italic=tpl.italic,
+            text_color=tpl.text_color,
+            show_border=tpl.show_border,
+            border_color=tpl.border_color,
+            border_width=tpl.border_width,
+            fill_background=tpl.fill_background,
+            bg_color=tpl.bg_color,
+            bg_opacity=tpl.bg_opacity,
+        )
+        dlg = QuickTextDialog(new_note, is_new=True, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            dlg.apply_to_note(new_note)
+            # Save style as template for next Quick Text
+            self._last_note_template = TextNoteItem.from_dict(new_note.to_dict())
+            self.text_notes.append(new_note)
+            self.canvas._set_selected_note(new_note.id)
+            self._mark_modified(True)
+            self.set_status(f"Added Quick Text note ({new_note.font_family} {new_note.font_size:.1f} pt).")
+
+    def _on_text_edit_requested(self, note_id: str) -> None:
+        note = next((n for n in self.text_notes if n.id == note_id), None)
+        if note is None:
+            return
+        dlg = QuickTextDialog(note, is_new=False, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            dlg.apply_to_note(note)
+            self._last_note_template = TextNoteItem.from_dict(note.to_dict())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Updated Quick Text note.")
+
+    # --- Canvas callbacks & Undo/Redo ---
+
+    def _push_undo(self, item: Tuple[Any, ...]) -> None:
+        self._undo_stack.append(item)
+        if len(self._undo_stack) > 80:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._update_undo_actions()
+
+    def _update_undo_actions(self) -> None:
+        self.act_undo.setEnabled(len(self._undo_stack) > 0)
+        self.act_redo.setEnabled(len(self._redo_stack) > 0)
+
+    def _on_canvas_layer_transformed(self, layer_id: str, old_snap: dict) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        new_snap = layer.transform_snapshot()
+        self._push_undo(("transform", layer_id, old_snap, new_snap))
+        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self._mark_modified(True)
+
+    def _on_canvas_layer_live_moved(self, layer_id: str) -> None:
+        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+
+    def _on_dimensions_changed(self) -> None:
+        self.canvas.update()
+        self._mark_modified(True)
+
+    def _on_dim_selection_changed(self, dim: Optional[DimensionItem]) -> None:
+        if dim is None:
+            return
+        self._syncing_dim_ui = True
+        try:
+            if dim.scale_denom is None:
+                self.cmb_dim_scale.setCurrentIndex(0)
+            else:
+                self.cmb_dim_scale.setCurrentText(_format_scale(dim.scale_denom))
+            idx_u = self.cmb_dim_unit.findText(dim.unit)
+            if idx_u >= 0:
+                self.cmb_dim_unit.setCurrentIndex(idx_u)
+            idx_t = self.cmb_dim_tick.findData(dim.tick_style)
+            if idx_t >= 0:
+                self.cmb_dim_tick.setCurrentIndex(idx_t)
+            self.spn_dim_fs.setValue(dim.font_size)
+            self.spn_dim_lw.setValue(dim.line_width)
+            self.canvas.dim_color = dim.color
+            self._update_dim_color_btn()
+        finally:
+            self._syncing_dim_ui = False
+
+    def _on_delete_key_action(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox, QComboBox, QPlainTextEdit)):
+            return
+        if self.canvas.selected_dim_id:
+            self.canvas.delete_selected_dimension()
+        elif self.canvas.selected_note_id:
+            self.canvas.delete_selected_note()
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            return
+        item = self._undo_stack.pop()
+        if item[0] == "transform":
+            _, layer_id, old_snap, new_snap = item
+            layer = self._find_layer(layer_id)
+            if layer is not None:
+                layer.restore_transform(old_snap)
+                self._redo_stack.append(item)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id)
+                self._sync_flip_buttons()
+                self.canvas.update()
+                self._mark_modified(True)
+                self.set_status(f"Undid transform on '{layer.layer_name}'.")
+        self._update_undo_actions()
+
+    def redo(self) -> None:
+        if not self._redo_stack:
+            return
+        item = self._redo_stack.pop()
+        if item[0] == "transform":
+            _, layer_id, old_snap, new_snap = item
+            layer = self._find_layer(layer_id)
+            if layer is not None:
+                layer.restore_transform(new_snap)
+                self._undo_stack.append(item)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id)
+                self._sync_flip_buttons()
+                self.canvas.update()
+                self._mark_modified(True)
+                self.set_status(f"Redid transform on '{layer.layer_name}'.")
+        self._update_undo_actions()
+
+    def reset_active_layer_transform(self) -> None:
+        layer = self.canvas.get_active_layer()
+        if layer is None:
+            return
+        old_snap = layer.transform_snapshot()
+        layer.dx_mm = 0.0
+        layer.dy_mm = 0.0
+        layer.rotation_deg = 0.0
+        layer.flip_h = False
+        layer.flip_v = False
+        layer.manual_scale_pct = 100.0
+        self._on_canvas_layer_transformed(layer.id, old_snap)
+        self._sync_flip_buttons()
+        self.canvas.update()
+        self.set_status(f"Reset transform for '{layer.layer_name}'.")
+
+    # --- Tool & Style Handlers ---
+
+    def _activate_tool(self, tool_key: str) -> None:
+        self.canvas.set_tool(tool_key)
+        self.set_status(f"Active tool: {tool_key}")
+
+    def _select_pan_action(self) -> None:
+        act = self._tool_actions.get("pan")
+        if act is not None:
+            act.setChecked(True)
+
+    def _on_export_mode_changed(self) -> None:
+        is_raster = self.cmb_export_mode.currentData() == "raster_ocg"
+        self.cmb_dpi.setEnabled(is_raster)
+        if not self._syncing_tab_ui and self.layers:
+            self._mark_modified(True)
+
+    def _on_blend_changed(self) -> None:
+        self.canvas.blend_mode = self.cmb_blend.currentData()
+        self.canvas.update()
+        if not self._syncing_tab_ui and self.layers:
+            self._mark_modified(True)
+
+    def _on_boost_changed(self, checked: bool) -> None:
+        self.canvas.enhance_thin_lines = checked
+        if not self.layers:
+            return
+        if not self._syncing_tab_ui:
+            self.canvas.update_thin_lines_fast()
+            self._mark_modified(True)
+            self.set_status(f"Thin Lines enhancement {'ON' if checked else 'OFF'}.")
+
+    def _set_preview_dpi(self, dpi: int) -> None:
+        if self.canvas.preview_dpi == dpi:
+            return
+        self.canvas.preview_dpi = dpi
+        self.doc_manager.clear_preview_cache()
+        for tab in self._tabs:
+            tab.layer_images.clear()
+        if not self.layers:
+            self.set_status(f"Canvas preview resolution set to {dpi} DPI.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            visible_layers = [l for l in self.layers if l.visible]
+            for idx, layer in enumerate(visible_layers):
+                self.set_status(f"Rendering {dpi} DPI preview ({idx + 1}/{len(visible_layers)}): {layer.layer_name}...")
+                QApplication.processEvents()
+                self.canvas.rebuild_layer_image(layer)
+            self.canvas.update()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.set_status(f"Canvas preview resolution set to {dpi} DPI.")
+
+    def _on_dim_scale_changed(self, text: str) -> None:
+        if self._syncing_dim_ui:
+            return
+        t = text.strip().lower()
+        if not t or t.startswith("auto"):
+            scale_val: Optional[float] = None
+        else:
+            parsed = _parse_scale_text(text)
+            if parsed is None or parsed <= 0:
+                return
+            scale_val = parsed
+
+        self.canvas.dim_scale_denom = scale_val
+        sel = self.canvas.get_selected_dim()
+        if sel is not None:
+            sel.scale_denom = scale_val
+            self._mark_modified(True)
+        self.canvas.update()
+
+    def _on_dim_style_changed(self) -> None:
+        if self._syncing_dim_ui:
+            return
+        self.canvas.dim_unit = self.cmb_dim_unit.currentText()
+        self.canvas.dim_tick_style = self.cmb_dim_tick.currentData()
+        self.canvas.dim_font_size = float(self.spn_dim_fs.value())
+        self.canvas.dim_line_width = float(self.spn_dim_lw.value())
+        sel = self.canvas.get_selected_dim()
+        if sel is not None:
+            sel.unit = self.canvas.dim_unit
+            sel.tick_style = self.canvas.dim_tick_style
+            sel.font_size = self.canvas.dim_font_size
+            sel.line_width = self.canvas.dim_line_width
+            self._mark_modified(True)
+        self.canvas.update()
+
+    def _update_dim_color_btn(self) -> None:
+        self.btn_dim_color.setStyleSheet(
+            f"QPushButton {{ background: {self.canvas.dim_color}; border: 1px solid #475569; border-radius: 5px; padding: 0; }}"
+        )
+
+    def _pick_dim_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self.canvas.dim_color), self, "Select Measurement Color")
+        if col.isValid():
+            self.canvas.dim_color = col.name()
+            self._update_dim_color_btn()
+            sel = self.canvas.get_selected_dim()
+            if sel is not None:
+                sel.color = col.name()
+                self._mark_modified(True)
+            self.canvas.update()
+
+    def clear_annotations(self) -> None:
+        if not self.dimensions and not self.text_notes:
+            return
+        self.dimensions.clear()
+        self.text_notes.clear()
+        self.canvas.selected_dim_id = None
+        self.canvas.selected_note_id = None
+        self.canvas.update()
+        self._mark_modified(True)
+        self.set_status("Cleared all measurements and text notes.")
+
+    def _on_calibration_picked(self, dist_sheet_pt: float) -> None:
+        ref = self.canvas.get_ref_layer()
+        active = self.canvas.get_active_layer()
+        if ref is None or active is None:
+            return
+
+        measured_paper_mm = dist_sheet_pt * MM_PER_PT
+        dlg = CalibrateScaleDialog(
+            measured_paper_mm=measured_paper_mm,
+            ref_scale=ref.drawing_scale,
+            active_layer_name=active.layer_name,
+            is_active_ref=(active.id == ref.id),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            real_mm, update_ref = dlg.get_result()
+            if measured_paper_mm > 1e-4 and real_mm > 0:
+                if update_ref:
+                    new_scale = round(real_mm / measured_paper_mm, 3)
+                    ref.drawing_scale = new_scale
+                    self.layer_panel.rebuild(self.layers, self.active_layer_id)
+                    self.canvas.update()
+                    self._mark_modified(True)
+                    self.set_status(f"Calibrated Reference Scale to 1:{new_scale:g}")
+                else:
+                    desired_paper_mm = real_mm / ref.drawing_scale
+                    factor = desired_paper_mm / measured_paper_mm
+                    old_snap = active.transform_snapshot()
+                    active.manual_scale_pct = round(active.manual_scale_pct * factor, 4)
+                    self._on_canvas_layer_transformed(active.id, old_snap)
+                    self.canvas.update()
+                    self.set_status(
+                        f"Calibrated '{active.layer_name}' Fine Scale to {active.manual_scale_pct:.2f}%"
+                    )
+
+    # --- Project Save / Load (.pdfovl) ---
+
+    def save_project_dialog(self) -> bool:
+        return self.save_project(force_dialog=False)
+
+    def save_project(self, force_dialog: bool = False) -> bool:
+        if not self.layers:
+            QMessageBox.information(self, "Save Project", "Add at least 1 PDF layer first.")
+            return False
+
+        tab = self.active_tab
+        path = self.current_project_path if (not force_dialog and self.current_project_path) else ""
+        if not path:
+            default_name = (
+                self.current_project_path
+                or (f"{tab.untitled_name.replace(' ', '_')}.pdfovl" if tab else "Overlay_Project.pdfovl")
+            )
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save Overlay Project", default_name, "PDF Overlay Project (*.pdfovl);;JSON (*.json)"
+            )
+            if not path:
+                return False
+            if not path.lower().endswith((".pdfovl", ".json")):
+                path += ".pdfovl"
+
+        data: Dict[str, Any] = {
+            "version": __version__,
+            "blend_mode": self.cmb_blend.currentData(),
+            "enhance_thin_lines": self.chk_boost.isChecked(),
+            "export_mode": self.cmb_export_mode.currentData(),
+            "export_dpi": self.cmb_dpi.currentData(),
+            "export_dims": self.chk_export_dims.isChecked(),
+            "layers": [l.to_dict() for l in self.layers],
+            "dimensions": [d.to_dict() for d in self.dimensions],
+            "text_notes": [n.to_dict() for n in self.text_notes],
+        }
+        try:
+            abs_path = os.path.abspath(path)
+            with open(abs_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            if tab is not None:
+                tab.project_path = abs_path
+                tab.is_modified = False
+                self._sync_tab_header(self._active_tab_idx)
+                self._update_window_title()
+            self.set_status(
+                f"Saved project '{os.path.basename(abs_path)}' ({len(self.layers)} layers, "
+                f"{len(self.dimensions)} dims, {len(self.text_notes)} text notes)."
+            )
+            return True
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Project Error", str(exc))
+            return False
+
+    def open_project_dialog(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Open Overlay Project(s)", "", "PDF Overlay Project (*.pdfovl *.json)"
+        )
+        for path in paths:
+            self.open_project_file(path)
+
+    def open_project_file(self, path: str) -> bool:
+        abs_path = os.path.abspath(path)
+        norm_target = os.path.normcase(abs_path)
+
+        # If this project is already open in a tab, switch straight to it
+        for idx, existing in enumerate(self._tabs):
+            if existing.project_path and os.path.normcase(os.path.abspath(existing.project_path)) == norm_target:
+                self.tab_bar.setCurrentIndex(idx)
+                self._update_window_title()
+                self.set_status(f"Switched to already open project '{os.path.basename(abs_path)}'.")
+                return True
+
+        try:
+            with open(abs_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Project Error", f"Could not read:\n{abs_path}\n\n{exc}")
+            return False
+
+        # Reuse active tab if it's completely blank & unsaved; otherwise open a new tab
+        cur_tab = self.active_tab
+        if cur_tab is None or not cur_tab.is_blank_untitled():
+            cur_tab = self.create_new_tab(switch_to=True)
+
+        try:
+            self.layers.clear()
+            self.dimensions.clear()
+            self.text_notes.clear()
+            self.canvas._layer_images.clear()
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self.canvas.selected_dim_id = None
+            self.canvas.selected_note_id = None
+
+            missing: List[str] = []
+            for ld in data.get("layers", []):
+                layer = LayerModel.from_dict(ld)
+                if not os.path.exists(layer.file_path):
+                    missing.append(layer.file_path)
+                    continue
+                self.layers.append(layer)
+                if layer.visible:
+                    self.canvas.rebuild_layer_image(layer)
+
+            for dd in data.get("dimensions", []):
+                self.dimensions.append(DimensionItem.from_dict(dd))
+
+            for nd in data.get("text_notes", []):
+                self.text_notes.append(TextNoteItem.from_dict(nd))
+
+            if self.layers:
+                if not any(l.is_reference for l in self.layers):
+                    self.layers[0].is_reference = True
+                self.active_layer_id = self.layers[-1].id
+                self.canvas.active_layer_id = self.active_layer_id
+            else:
+                self.active_layer_id = None
+                self.canvas.active_layer_id = None
+
+            self._syncing_tab_ui = True
+            try:
+                blend = data.get("blend_mode", "multiply")
+                idx_b = self.cmb_blend.findData(blend)
+                if idx_b >= 0:
+                    self.cmb_blend.setCurrentIndex(idx_b)
+                self.canvas.blend_mode = str(self.cmb_blend.currentData())
+
+                exp_mode = data.get("export_mode", "raster_ocg")
+                idx_m = self.cmb_export_mode.findData(exp_mode)
+                if idx_m >= 0:
+                    self.cmb_export_mode.setCurrentIndex(idx_m)
+                self.cmb_dpi.setEnabled(self.cmb_export_mode.currentData() == "raster_ocg")
+
+                exp_dpi = data.get("export_dpi", 300)
+                idx_d = self.cmb_dpi.findData(exp_dpi)
+                if idx_d >= 0:
+                    self.cmb_dpi.setCurrentIndex(idx_d)
+
+                boost = bool(data.get("enhance_thin_lines", True))
+                self.chk_boost.setChecked(boost)
+                self.canvas.enhance_thin_lines = boost
+
+                exp_dims = bool(data.get("export_dims", True))
+                self.chk_export_dims.setChecked(exp_dims)
+            finally:
+                self._syncing_tab_ui = False
+
+            # Apply loaded Thin Lines setting to rendered images
+            if self.layers:
+                self.canvas.update_thin_lines_fast()
+
+            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            self._sync_flip_buttons()
+            self._update_undo_actions()
+            self.canvas.fit_to_sheet()
+
+            cur_tab.project_path = abs_path
+            cur_tab.is_modified = False
+            self._save_ui_to_active_tab()
+            self._sync_tab_header(self._active_tab_idx)
+            self._update_window_title()
+
+            if missing:
+                QMessageBox.warning(
+                    self, "Missing PDF Files", "Some source PDFs were not found:\n" + "\n".join(missing)
+                )
+            self.set_status(
+                f"Opened '{os.path.basename(abs_path)}' ({len(self.layers)} layers, "
+                f"{len(self.dimensions)} dims, {len(self.text_notes)} notes)."
+            )
+            return True
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Project Error", str(exc))
+            return False
+
+    def clear_all(self) -> None:
+        self.layers.clear()
+        self.dimensions.clear()
+        self.text_notes.clear()
+        self.active_layer_id = None
+        self.canvas.active_layer_id = None
+        self.canvas.selected_dim_id = None
+        self.canvas.selected_note_id = None
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._update_undo_actions()
+        self.canvas.rebuild_all_layer_images()
+        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self._sync_flip_buttons()
+        self._cleanup_unused_docs()
+        tab = self.active_tab
+        if tab is not None:
+            tab.is_modified = bool(tab.project_path)
+            self._sync_tab_header(self._active_tab_idx)
+            self._update_window_title()
+        self.set_status("Cleared all layers, measurements, and text notes in the current tab.")
+
+    # --- Export Layered PDF ---
+
+    def export_pdf_dialog(self) -> None:
+        if not self.layers:
+            QMessageBox.information(self, "Export PDF", "Please add at least 1 PDF file first.")
+            return
+        if not any(l.visible for l in self.layers):
+            QMessageBox.warning(self, "Export PDF", "Please check at least 1 visible layer to export.")
+            return
+
+        opt_dlg = ExportOptionsDialog(
+            layers=self.layers,
+            dim_count=len(self.dimensions),
+            note_count=len(self.text_notes),
+            export_mode=self.cmb_export_mode.currentData(),
+            dpi=int(self.cmb_dpi.currentData()),
+            blend_mode=self.cmb_blend.currentData(),
+            enhance_thin_lines=self.chk_boost.isChecked(),
+            export_dims=self.chk_export_dims.isChecked(),
+            parent=self,
+        )
+        if opt_dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        export_mode, dpi, blend_mode, boost, export_dims = opt_dlg.get_settings()
+
+        idx_m = self.cmb_export_mode.findData(export_mode)
+        if idx_m >= 0:
+            self.cmb_export_mode.setCurrentIndex(idx_m)
+        idx_d = self.cmb_dpi.findData(dpi)
+        if idx_d >= 0:
+            self.cmb_dpi.setCurrentIndex(idx_d)
+        idx_b = self.cmb_blend.findData(blend_mode)
+        if idx_b >= 0:
+            self.cmb_blend.setCurrentIndex(idx_b)
+        self.chk_boost.setChecked(boost)
+        self.chk_export_dims.setChecked(export_dims)
+
+        suffix = "RasterLayers" if export_mode == "raster_ocg" else "VectorLayers"
+        if self.current_project_path:
+            proj_dir = os.path.dirname(self.current_project_path)
+            proj_stem = os.path.splitext(os.path.basename(self.current_project_path))[0]
+            default_name = os.path.join(proj_dir, f"{proj_stem}_{suffix}.pdf")
+        else:
+            default_name = f"Overlay_{suffix}.pdf"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Layered Overlay PDF", default_name, "PDF Files (*.pdf)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".pdf"):
+            out_path += ".pdf"
+
+        layers_copy = [LayerModel.from_dict(l.to_dict()) for l in self.layers]
+        dims_copy = [DimensionItem.from_dict(d.to_dict()) for d in self.dimensions]
+        notes_copy = [TextNoteItem.from_dict(n.to_dict()) for n in self.text_notes]
+        mode_lbl = self.cmb_export_mode.currentText()
+        exported_dim_count = len(dims_copy) if export_dims else 0
+        exported_note_count = len(notes_copy) if export_dims else 0
+
+        self._progress_dlg = QProgressDialog("Exporting layered PDF...", None, 0, len(layers_copy) + 1, self)
+        self._progress_dlg.setWindowTitle("Exporting Overlay PDF")
+        self._progress_dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self._progress_dlg.setMinimumDuration(0)
+        self._progress_dlg.setValue(0)
+        self._progress_dlg.show()
+
+        self.btn_export.setEnabled(False)
+
+        worker_doc_mgr = PDFDocumentManager()
+        self._export_worker = ExportWorker(
+            output_path=out_path,
+            layers=layers_copy,
+            dimensions=dims_copy,
+            text_notes=notes_copy,
+            doc_manager=worker_doc_mgr,
+            export_mode=export_mode,
+            dpi=dpi,
+            blend_mode=blend_mode,
+            enhance_thin_lines=boost,
+            include_hidden_layers=False,
+            export_dimensions=export_dims,
+        )
+        self._export_worker.progress.connect(self._on_export_progress)
+        self._export_worker.finished_ok.connect(
+            lambda c, w, h, p: self._on_export_done(
+                c, w, h, p, worker_doc_mgr, mode_lbl, exported_dim_count, exported_note_count
+            )
+        )
+        self._export_worker.failed.connect(lambda err: self._on_export_failed(err, worker_doc_mgr))
+        self._export_worker.start()
+
+    def _on_export_progress(self, cur: int, tot: int, msg: str) -> None:
+        if self._progress_dlg is not None:
+            self._progress_dlg.setMaximum(max(1, tot))
+            self._progress_dlg.setValue(cur)
+            self._progress_dlg.setLabelText(msg)
+        self.set_status(msg)
+
+    def _on_export_done(
+        self,
+        count: int,
+        w_mm: float,
+        h_mm: float,
+        path: str,
+        worker_doc_mgr: PDFDocumentManager,
+        mode_lbl: str = "",
+        exported_dim_count: int = 0,
+        exported_note_count: int = 0,
+    ) -> None:
+        worker_doc_mgr.close_all()
+        if self._progress_dlg is not None:
+            self._progress_dlg.close()
+            self._progress_dlg = None
+        self.btn_export.setEnabled(True)
+
+        mode_lbl = mode_lbl or self.cmb_export_mode.currentText()
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        self.set_status(
+            f"Exported '{os.path.basename(path)}' ({count} OCG layers, {w_mm:.0f}×{h_mm:.0f} mm, {size_mb:.2f} MB)."
+        )
+
+        extra_layers = []
+        if exported_dim_count:
+            extra_layers.append("1 Dimensions layer")
+        if exported_note_count:
+            extra_layers.append("1 Text Notes layer")
+        extra_str = (" + " + " + ".join(extra_layers)) if extra_layers else ""
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Export Successful")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(
+            f"<b>Successfully exported layered PDF!</b><br><br>"
+            f"<b>File:</b> {path}<br>"
+            f"<b>File Size:</b> {size_mb:.2f} MB<br>"
+            f"<b>Sheet Size:</b> {w_mm:.1f} × {h_mm:.1f} mm<br>"
+            f"<b>PDF Layers (OCG):</b> {count} drawing layer(s){extra_str}<br>"
+            f"<b>Format:</b> {mode_lbl}<br><br>"
+            "Open in <b>PDF-XChange Editor, Adobe Acrobat, Foxit, or Bluebeam</b> "
+            "to toggle each PDF layer ON/OFF cleanly."
+        )
+        btn_open = box.addButton("Open PDF", QMessageBox.ButtonRole.AcceptRole)
+        btn_folder = box.addButton("Open Folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_open:
+            os.startfile(path)
+        elif clicked == btn_folder:
+            os.startfile(os.path.dirname(path))
+
+    def _on_export_failed(self, err: str, worker_doc_mgr: PDFDocumentManager) -> None:
+        worker_doc_mgr.close_all()
+        if self._progress_dlg is not None:
+            self._progress_dlg.close()
+            self._progress_dlg = None
+        self.btn_export.setEnabled(True)
+        self.set_status("Export failed.")
+        QMessageBox.critical(self, "Export Error", f"Failed to export PDF:\n\n{err}")
+
+    # --- Help & About Dialogs ---
+
+    def show_about_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About PDF Architectural Drawing Overlay Tool")
+        dlg.setModal(True)
+        dlg.resize(410, 240)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        icon_lbl = QLabel()
+        icon_path = resource_path(os.path.join("assets", "app_icon.png"))
+        if os.path.exists(icon_path):
+            pix = QPixmap(icon_path).scaled(
+                64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            icon_lbl.setPixmap(pix)
+        top.addWidget(icon_lbl)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(3)
+        lbl_name = QLabel(f"<b>PDF Architectural Drawing Overlay Tool</b>")
+        lbl_name.setStyleSheet("font-size: 14px; color: #0f172a;")
+        lbl_ver = QLabel(f"Version {__version__} (Windows Portable)")
+        lbl_ver.setStyleSheet("font-size: 12px; color: #475569;")
+        lbl_author = QLabel("<b>Author: Tu Thanh Nhan</b>")
+        lbl_author.setStyleSheet("font-size: 13px; color: #1d4ed8; margin-top: 2px;")
+        title_box.addWidget(lbl_name)
+        title_box.addWidget(lbl_ver)
+        title_box.addWidget(lbl_author)
+        top.addLayout(title_box, 1)
+        lay.addLayout(top)
+
+        desc = QLabel(
+            "Standalone architectural CAD/PDF overlay utility supporting multi-page thumbnail "
+            "selection, per-layer recoloring, Multiply/Darken blending, vector & 4-corner OSNAP "
+            "alignment, PDF-XChange-style measurements, Quick Text notes, and clean single-OCG "
+            "layered PDF export (Raster & Vector)."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("font-size: 11.5px; color: #374151; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 9px;")
+        lay.addWidget(desc)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        btns.accepted.connect(dlg.accept)
+        lay.addWidget(btns)
+        dlg.exec()
+
+    def show_help_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            "Workflow & Shortcuts Guide",
+            "<h3>Architectural PDF Overlay Workflow</h3>"
+            "<ol>"
+            "<li><b>Add PDFs (Ctrl+O)</b> or drag &amp; drop 2+ architectural PDFs. Multi-page PDFs open a thumbnail picker.</li>"
+            "<li><b>Set Reference &amp; Drawing Scales:</b> Click <b>Ref</b> on your base sheet (e.g. 1:100). "
+            "Set each layer's scale (1:50, 1:100, 1:200...) to normalize sizes before aligning.</li>"
+            "<li><b>Fast Align (Vector OSNAP):</b> Select the moving layer in the sidebar, then use:<br>"
+            "• <b>1-Pt (1):</b> Snap source point → target point.<br>"
+            "• <b>Axis X (X) / Axis Y (Y):</b> Snap vertical or horizontal grid line on moving layer → matching grid line on target.<br>"
+            "• <b>2-Pt (2):</b> Snap 2 source points → 2 target points to match Position + Scale (+ optional Rotation).<br>"
+            "• <b>Fine Nudge:</b> Arrow keys (0.5 mm), Ctrl+Arrows (0.1 mm), Shift+Arrows (5 mm), or <b>Alt+Drag</b>.</li>"
+            "<li><b>Measurements &amp; Quick Text:</b> Use <b>Dim (D)</b>, <b>Perim (P)</b>, <b>Area (A)</b>, <b>Text (T)</b>, or <b>Calib (C)</b>.<br>"
+            "• In <b>Select (V)</b> mode: click any measurement or text note to select, <b>drag to move</b>, "
+            "<b>double-click text to edit</b>, drag square handles to edit vertices/offset, or press <b>Delete</b> to remove.</li>"
+            "<li><b>Save Overlay PDF (Ctrl+E):</b> Strips all original CAD layers and creates "
+            "<b>1 clean toggleable PDF Layer (OCG) per PDF</b> (+ Dimensions / Text Notes layers).</li>"
+            "</ol>",
+        )
+
+    def closeEvent(self, event) -> None:
+        for idx in range(len(self._tabs)):
+            if not self._confirm_close_tab(idx):
+                event.ignore()
+                return
+        self.doc_manager.close_all()
+        super().closeEvent(event)

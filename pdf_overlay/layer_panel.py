@@ -1,0 +1,578 @@
+from __future__ import annotations
+
+from typing import List, Optional
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
+    QDoubleSpinBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .models import LayerModel, MM_PER_PT, STANDARD_SCALES
+from .ui_widgets import CenteredVectorButton, FluentComboBox
+
+
+def _parse_scale_text(text: str) -> Optional[float]:
+    s = text.strip().replace(" ", "")
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) == 2:
+            try:
+                num = float(parts[0])
+                den = float(parts[1])
+                if num > 0 and den > 0:
+                    return den / num
+            except ValueError:
+                return None
+    try:
+        val = float(s)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _format_scale(denom: float) -> str:
+    if abs(denom - round(denom)) < 1e-3:
+        return f"1:{int(round(denom))}"
+    return f"1:{denom:.2f}"
+
+
+class LayerCardWidget(QFrame):
+    """Single PDF Layer card with color, OCG name, scale 1:N, Fit Sheet, rotation, dX/dY mm, opacity."""
+
+    selected = Signal(str)
+    changed = Signal(str, bool)  # (layer_id, needs_recolor)
+    remove_requested = Signal(str)
+    repick_requested = Signal(str)
+    set_ref_requested = Signal(str)
+    fit_sheet_requested = Signal(str)
+    move_order_requested = Signal(str, int)  # (layer_id, delta -1 or +1)
+
+    def __init__(
+        self,
+        layer: LayerModel,
+        ref_scale: float,
+        is_active: bool,
+        index: int,
+        total: int,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.layer = layer
+        self.ref_scale = ref_scale
+        self._updating = False
+
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setObjectName("LayerCard")
+        self._apply_card_style(is_active, layer.is_reference)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 7, 8, 7)
+        root.setSpacing(5)
+
+        # --- Row 1: Visibility, Color, Orig Color, Editable OCG Layer Name, REF, Up/Down, Remove ---
+        r1 = QHBoxLayout()
+        r1.setSpacing(4)
+
+        self.chk_vis = QCheckBox()
+        self.chk_vis.setChecked(layer.visible)
+        self.chk_vis.setToolTip("Show / Hide layer (also selects layer for 'Fit Checked' & PDF OCG visibility)")
+        self.chk_vis.toggled.connect(self._on_vis_changed)
+        r1.addWidget(self.chk_vis)
+
+        self.btn_color = QPushButton()
+        self.btn_color.setFixedSize(24, 22)
+        self.btn_color.setToolTip("Choose recolor tint for this PDF layer")
+        self._update_color_button()
+        self.btn_color.clicked.connect(self._pick_color)
+        r1.addWidget(self.btn_color)
+
+        self.btn_orig = QPushButton("Orig")
+        self.btn_orig.setCheckable(True)
+        self.btn_orig.setChecked(layer.keep_original_color)
+        self.btn_orig.setFixedHeight(22)
+        self.btn_orig.setToolTip("Keep original PDF colors instead of recoloring")
+        self.btn_orig.setStyleSheet(
+            "QPushButton { font-size: 10px; padding: 0 5px; color: #1f2937; border: 1px solid #cbd5e1; border-radius: 4px; background: #ffffff; }"
+            "QPushButton:checked { background: #fef3c7; border-color: #f59e0b; color: #92400e; font-weight: 600; }"
+        )
+        self.btn_orig.toggled.connect(self._on_orig_color_toggled)
+        r1.addWidget(self.btn_orig)
+
+        self.btn_lock = QPushButton("Locked" if layer.locked else "Lock")
+        self.btn_lock.setCheckable(True)
+        self.btn_lock.setChecked(layer.locked)
+        self.btn_lock.setFixedHeight(22)
+        self.btn_lock.setToolTip("Lock layer position, scale & rotation to prevent accidental moves")
+        self.btn_lock.setStyleSheet(
+            "QPushButton { font-size: 10px; padding: 0 5px; color: #475569; border: 1px solid #cbd5e1; border-radius: 4px; background: #ffffff; }"
+            "QPushButton:hover { background: #f1f5f9; }"
+            "QPushButton:checked { background: #fee2e2; border-color: #ef4444; color: #b91c1c; font-weight: 700; }"
+        )
+        self.btn_lock.toggled.connect(self._on_lock_toggled)
+        r1.addWidget(self.btn_lock)
+
+        self.edit_name = QLineEdit(layer.layer_name)
+        self.edit_name.setToolTip(
+            f"PDF Layer (OCG) Name — exported to PDF Layers panel\nFile: {layer.file_path}\n"
+            f"Sheet: {layer.page_width_pt * MM_PER_PT:.0f} × {layer.page_height_pt * MM_PER_PT:.0f} mm"
+        )
+        self.edit_name.setStyleSheet(
+            "QLineEdit { font-size: 12px; font-weight: 600; color: #111827; border: 1px solid transparent; background: transparent; padding: 1px 3px; }"
+            "QLineEdit:focus { border: 1px solid #3b82f6; background: #ffffff; color: #111827; border-radius: 4px; }"
+        )
+        self.edit_name.editingFinished.connect(self._on_name_edited)
+        r1.addWidget(self.edit_name, 1)
+
+        self.btn_ref = QPushButton("REF" if layer.is_reference else "Ref")
+        self.btn_ref.setFixedHeight(22)
+        self.btn_ref.setToolTip("Set as Reference Sheet (defines output paper size & base drawing scale)")
+        if layer.is_reference:
+            self.btn_ref.setStyleSheet(
+                "QPushButton { font-size: 10px; font-weight: 700; padding: 0 6px; background: #1d4ed8; color: white; border: none; border-radius: 4px; }"
+            )
+        else:
+            self.btn_ref.setStyleSheet(
+                "QPushButton { font-size: 10px; padding: 0 6px; background: #f3f4f6; color: #4b5563; border: 1px solid #cbd5e1; border-radius: 4px; }"
+                "QPushButton:hover { background: #dbeafe; color: #1d4ed8; }"
+            )
+        self.btn_ref.clicked.connect(lambda: self.set_ref_requested.emit(self.layer.id))
+        r1.addWidget(self.btn_ref)
+
+        btn_up = CenteredVectorButton(
+            kind="up",
+            size=20,
+            radius=4,
+            bg="#dbe3ef",
+            border="#b8c4d6",
+            fg="#1e293b",
+            hover_bg="#c4d1e5",
+            hover_border="#94a3b8",
+            hover_fg="#0f172a",
+            stroke=1.55,
+        )
+        btn_up.setEnabled(index > 0)
+        btn_up.setToolTip("Move layer up")
+        btn_up.clicked.connect(lambda: self.move_order_requested.emit(self.layer.id, -1))
+        r1.addWidget(btn_up)
+
+        btn_dn = CenteredVectorButton(
+            kind="down",
+            size=20,
+            radius=4,
+            bg="#dbe3ef",
+            border="#b8c4d6",
+            fg="#1e293b",
+            hover_bg="#c4d1e5",
+            hover_border="#94a3b8",
+            hover_fg="#0f172a",
+            stroke=1.55,
+        )
+        btn_dn.setEnabled(index < total - 1)
+        btn_dn.setToolTip("Move layer down")
+        btn_dn.clicked.connect(lambda: self.move_order_requested.emit(self.layer.id, 1))
+        r1.addWidget(btn_dn)
+
+        btn_del = CenteredVectorButton(
+            kind="close",
+            size=20,
+            radius=4,
+            bg="#dbe3ef",
+            border="#b8c4d6",
+            fg="#1e293b",
+            hover_bg="#fee2e2",
+            hover_border="#f87171",
+            hover_fg="#dc2626",
+            pressed_bg="#fecaca",
+            pressed_border="#ef4444",
+            pressed_fg="#b91c1c",
+            stroke=1.55,
+        )
+        btn_del.setToolTip("Remove layer")
+        btn_del.clicked.connect(lambda: self.remove_requested.emit(self.layer.id))
+        r1.addWidget(btn_del)
+        root.addLayout(r1)
+
+        # --- Row 2: Scale 1:N, Effective Scale badge, Fit Sheet, Page Pick ---
+        r2 = QHBoxLayout()
+        r2.setSpacing(6)
+
+        lbl_scale = QLabel("Scale:")
+        lbl_scale.setStyleSheet("font-size: 11px; color: #374151;")
+        r2.addWidget(lbl_scale)
+
+        self.cmb_scale = FluentComboBox()
+        self.cmb_scale.setEditable(True)
+        self.cmb_scale.setFixedWidth(84)
+        self.cmb_scale.setToolTip(
+            "Drawing scale of this PDF (e.g. 1:50, 1:100, 1:200).\n"
+            "Automatically normalizes this layer to match the Reference layer's scale."
+        )
+        for s in STANDARD_SCALES:
+            self.cmb_scale.addItem(_format_scale(s), s)
+        self.cmb_scale.setCurrentText(_format_scale(layer.drawing_scale))
+        self.cmb_scale.currentTextChanged.connect(self._on_scale_changed)
+        r2.addWidget(self.cmb_scale)
+
+        self.lbl_eff = QLabel()
+        self.lbl_eff.setStyleSheet(
+            "font-size: 11px; font-weight: 600; color: #0369a1; background: #e0f2fe; padding: 2px 6px; border-radius: 4px;"
+        )
+        self._update_eff_label()
+        r2.addWidget(self.lbl_eff)
+
+        self.btn_fit_card: Optional[QPushButton] = None
+        if not layer.is_reference:
+            self.btn_fit_card = QPushButton("Fit to Ref")
+            self.btn_fit_card.setFixedHeight(22)
+            self.btn_fit_card.setToolTip("One-click: Align & scale this sheet to match the Reference sheet boundaries (dX=0, dY=0)")
+            self.btn_fit_card.setStyleSheet(
+                "QPushButton { font-size: 10px; font-weight: 600; padding: 0 7px; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 4px; }"
+                "QPushButton:hover { background: #d1fae5; }"
+                "QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }"
+            )
+            self.btn_fit_card.clicked.connect(lambda: self.fit_sheet_requested.emit(self.layer.id))
+            r2.addWidget(self.btn_fit_card)
+
+        r2.addStretch()
+
+        if layer.page_count > 1:
+            btn_pick = QPushButton(f"P.{layer.page_num + 1}/{layer.page_count}")
+            btn_pick.setFixedHeight(22)
+            btn_pick.setToolTip("Pick another page from this multi-page PDF")
+            btn_pick.setStyleSheet(
+                "QPushButton { font-size: 11px; padding: 0 6px; background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 4px; }"
+                "QPushButton:hover { background: #dbeafe; }"
+            )
+            btn_pick.clicked.connect(lambda: self.repick_requested.emit(self.layer.id))
+            r2.addWidget(btn_pick)
+
+        root.addLayout(r2)
+
+        # --- Row 3: dX(mm), dY(mm), Rotation(°), Opacity(%) ---
+        r3 = QHBoxLayout()
+        r3.setSpacing(4)
+
+        lbl_dx = QLabel("dX:")
+        lbl_dx.setStyleSheet("font-size: 11px; color: #374151;")
+        r3.addWidget(lbl_dx)
+        self.spn_dx = QDoubleSpinBox()
+        self.spn_dx.setRange(-10000.0, 10000.0)
+        self.spn_dx.setDecimals(2)
+        self.spn_dx.setSingleStep(0.5)
+        self.spn_dx.setValue(layer.dx_mm)
+        self.spn_dx.setFixedWidth(60)
+        self.spn_dx.setToolTip("Horizontal offset in mm")
+        self.spn_dx.valueChanged.connect(self._on_dx_changed)
+        r3.addWidget(self.spn_dx)
+
+        lbl_dy = QLabel("dY:")
+        lbl_dy.setStyleSheet("font-size: 11px; color: #374151;")
+        r3.addWidget(lbl_dy)
+        self.spn_dy = QDoubleSpinBox()
+        self.spn_dy.setRange(-10000.0, 10000.0)
+        self.spn_dy.setDecimals(2)
+        self.spn_dy.setSingleStep(0.5)
+        self.spn_dy.setValue(layer.dy_mm)
+        self.spn_dy.setFixedWidth(60)
+        self.spn_dy.setToolTip("Vertical offset in mm")
+        self.spn_dy.valueChanged.connect(self._on_dy_changed)
+        r3.addWidget(self.spn_dy)
+
+        lbl_rot = QLabel("∠:")
+        lbl_rot.setStyleSheet("font-size: 11px; color: #374151;")
+        r3.addWidget(lbl_rot)
+        self.spn_rot = QDoubleSpinBox()
+        self.spn_rot.setRange(-360.0, 360.0)
+        self.spn_rot.setDecimals(1)
+        self.spn_rot.setSingleStep(90.0)
+        self.spn_rot.setValue(layer.rotation_deg)
+        self.spn_rot.setFixedWidth(52)
+        self.spn_rot.setToolTip("Rotation in degrees (clockwise)")
+        self.spn_rot.valueChanged.connect(self._on_rot_changed)
+        r3.addWidget(self.spn_rot)
+
+        lbl_op = QLabel("Op:")
+        lbl_op.setStyleSheet("font-size: 11px; color: #374151;")
+        r3.addWidget(lbl_op)
+        self.spn_op = QSpinBox()
+        self.spn_op.setRange(10, 100)
+        self.spn_op.setSingleStep(10)
+        self.spn_op.setSuffix("%")
+        self.spn_op.setValue(layer.opacity)
+        self.spn_op.setFixedWidth(56)
+        self.spn_op.valueChanged.connect(self._on_op_changed)
+        r3.addWidget(self.spn_op)
+
+        r3.addStretch()
+        root.addLayout(r3)
+        self._apply_lock_state()
+
+    def _apply_lock_state(self) -> None:
+        unlocked = not self.layer.locked
+        self.btn_lock.setText("Locked" if self.layer.locked else "Lock")
+        self.cmb_scale.setEnabled(unlocked)
+        self.spn_dx.setEnabled(unlocked)
+        self.spn_dy.setEnabled(unlocked)
+        self.spn_rot.setEnabled(unlocked)
+        if self.btn_fit_card is not None:
+            self.btn_fit_card.setEnabled(unlocked)
+
+    def _apply_card_style(self, is_active: bool, is_ref: bool) -> None:
+        if is_active:
+            self.setStyleSheet(
+                "#LayerCard { background: #eff6ff; border: 2px solid #2563eb; border-radius: 7px; }"
+            )
+        elif is_ref:
+            self.setStyleSheet(
+                "#LayerCard { background: #f8fafc; border: 1.5px solid #93c5fd; border-radius: 7px; }"
+            )
+        else:
+            self.setStyleSheet(
+                "#LayerCard { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 7px; }"
+            )
+
+    def _update_color_button(self) -> None:
+        if self.layer.keep_original_color:
+            self.btn_color.setStyleSheet(
+                "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #ef4444, stop:0.5 #22c55e, stop:1 #3b82f6); "
+                "border: 1px solid #9ca3af; border-radius: 4px; }"
+            )
+        else:
+            self.btn_color.setStyleSheet(
+                f"QPushButton {{ background: {self.layer.color}; border: 1px solid #6b7280; border-radius: 4px; }}"
+            )
+
+    def _update_eff_label(self) -> None:
+        eff = self.layer.effective_scale(self.ref_scale)
+        self.lbl_eff.setText(f"{eff:.3f}×")
+        self.lbl_eff.setToolTip(
+            f"Effective scale on Reference sheet (Ref is {_format_scale(self.ref_scale)}): {eff:.4f}×"
+        )
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self.selected.emit(self.layer.id)
+        super().mousePressEvent(event)
+
+    def sync_from_model(self, ref_scale: float, is_active: bool) -> None:
+        self._updating = True
+        try:
+            self.ref_scale = ref_scale
+            self._apply_card_style(is_active, self.layer.is_reference)
+            self.chk_vis.setChecked(self.layer.visible)
+            self.btn_lock.setChecked(self.layer.locked)
+            self._apply_lock_state()
+            self.btn_orig.setChecked(self.layer.keep_original_color)
+            self._update_color_button()
+            if self.edit_name.text() != self.layer.layer_name:
+                self.edit_name.setText(self.layer.layer_name)
+            if abs(self.spn_dx.value() - self.layer.dx_mm) > 1e-4:
+                self.spn_dx.setValue(self.layer.dx_mm)
+            if abs(self.spn_dy.value() - self.layer.dy_mm) > 1e-4:
+                self.spn_dy.setValue(self.layer.dy_mm)
+            if abs(self.spn_rot.value() - self.layer.rotation_deg) > 1e-4:
+                self.spn_rot.setValue(self.layer.rotation_deg)
+            if self.spn_op.value() != self.layer.opacity:
+                self.spn_op.setValue(self.layer.opacity)
+            self._update_eff_label()
+        finally:
+            self._updating = False
+
+    def _pick_color(self) -> None:
+        self.selected.emit(self.layer.id)
+        col = QColorDialog.getColor(QColor(self.layer.color), self, "Select Layer Color")
+        if col.isValid():
+            self.layer.color = col.name()
+            self.layer.keep_original_color = False
+            self._updating = True
+            self.btn_orig.setChecked(False)
+            self._updating = False
+            self._update_color_button()
+            self.changed.emit(self.layer.id, True)
+
+    def _on_vis_changed(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self.layer.visible = checked
+        self.changed.emit(self.layer.id, False)
+
+    def _on_lock_toggled(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self.layer.locked = checked
+        self._apply_lock_state()
+        self.changed.emit(self.layer.id, False)
+
+    def _on_orig_color_toggled(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self.layer.keep_original_color = checked
+        self._update_color_button()
+        self.changed.emit(self.layer.id, True)
+
+    def _on_name_edited(self) -> None:
+        if self._updating:
+            return
+        name = self.edit_name.text().strip()
+        if name:
+            self.layer.layer_name = name
+
+    def _on_scale_changed(self, text: str) -> None:
+        if self._updating:
+            return
+        val = _parse_scale_text(text)
+        if val is not None and val > 0:
+            self.layer.drawing_scale = val
+            self.layer.manual_scale_pct = 100.0
+            self._update_eff_label()
+            self.changed.emit(self.layer.id, False)
+
+    def _on_dx_changed(self, val: float) -> None:
+        if self._updating:
+            return
+        self.layer.dx_mm = val
+        self.changed.emit(self.layer.id, False)
+
+    def _on_dy_changed(self, val: float) -> None:
+        if self._updating:
+            return
+        self.layer.dy_mm = val
+        self.changed.emit(self.layer.id, False)
+
+    def _on_rot_changed(self, val: float) -> None:
+        if self._updating:
+            return
+        self.layer.rotation_deg = val
+        self.changed.emit(self.layer.id, False)
+
+    def _on_op_changed(self, val: int) -> None:
+        if self._updating:
+            return
+        self.layer.opacity = val
+        self.changed.emit(self.layer.id, True)
+
+
+class LayerPanel(QWidget):
+    """Left sidebar holding all PDF layer cards and one-click Fit Checked to Ref action."""
+
+    layer_selected = Signal(str)
+    layer_changed = Signal(str, bool)
+    layer_removed = Signal(str)
+    layer_repick = Signal(str)
+    layer_set_ref = Signal(str)
+    layer_fit_sheet = Signal(str)
+    fit_all_checked_requested = Signal()
+    layer_reordered = Signal(str, int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumWidth(365)
+        self.setMaximumWidth(450)
+        self._cards: dict[str, LayerCardWidget] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("<b>PDF Layers (1 File = 1 OCG)</b>")
+        hdr.setStyleSheet("font-size: 13px; color: #111827;")
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+
+        self.btn_fit_checked = QPushButton("Fit Checked to Ref")
+        self.btn_fit_checked.setFixedHeight(23)
+        self.btn_fit_checked.setToolTip(
+            "One-click: Align & scale ALL checked layers to fit the Reference sheet boundaries (resets accidental moves)"
+        )
+        self.btn_fit_checked.setStyleSheet(
+            "QPushButton { font-size: 11px; font-weight: 600; padding: 0 8px; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 5px; }"
+            "QPushButton:hover { background: #d1fae5; }"
+        )
+        self.btn_fit_checked.clicked.connect(self.fit_all_checked_requested)
+        hdr_row.addWidget(self.btn_fit_checked)
+        layout.addLayout(hdr_row)
+
+        tip = QLabel(
+            "• Click a card to set the <b>Active Moving Layer</b> for Align / Move.\n"
+            "• OSNAP snaps to both vector lines AND all <b>4 sheet corners</b>.\n"
+            "• Use <b>Fit Checked to Ref</b> to align 2+ layers by paper size in 1 click."
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("font-size: 11px; color: #4b5563; background: #ffffff; border: 1px solid #e2e8f0; padding: 6px; border-radius: 6px;")
+        layout.addWidget(tip)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background: #f3f4f6; border: none; }")
+
+        self.container = QWidget()
+        self.container.setStyleSheet("background: #f3f4f6;")
+        self.cards_layout = QVBoxLayout(self.container)
+        self.cards_layout.setContentsMargins(0, 0, 2, 0)
+        self.cards_layout.setSpacing(7)
+        self.cards_layout.addStretch()
+
+        self.scroll.setWidget(self.container)
+        layout.addWidget(self.scroll, 1)
+
+    def rebuild(self, layers: List[LayerModel], active_layer_id: Optional[str]) -> None:
+        while self.cards_layout.count() > 0:
+            item = self.cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._cards.clear()
+
+        ref_layer = next((l for l in layers if l.is_reference), layers[0] if layers else None)
+        ref_scale = ref_layer.drawing_scale if ref_layer else 100.0
+
+        self.btn_fit_checked.setEnabled(len(layers) >= 2)
+
+        if not layers:
+            empty = QLabel("No PDF files loaded yet.\nClick '+ Add PDFs' to import architectural drawings.")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet("color: #9ca3af; font-size: 12px; padding: 28px 12px;")
+            self.cards_layout.addWidget(empty)
+        else:
+            for idx, layer in enumerate(layers):
+                card = LayerCardWidget(
+                    layer=layer,
+                    ref_scale=ref_scale,
+                    is_active=(layer.id == active_layer_id),
+                    index=idx,
+                    total=len(layers),
+                )
+                card.selected.connect(self.layer_selected)
+                card.changed.connect(self.layer_changed)
+                card.remove_requested.connect(self.layer_removed)
+                card.repick_requested.connect(self.layer_repick)
+                card.set_ref_requested.connect(self.layer_set_ref)
+                card.fit_sheet_requested.connect(self.layer_fit_sheet)
+                card.move_order_requested.connect(self.layer_reordered)
+                self.cards_layout.addWidget(card)
+                self._cards[layer.id] = card
+
+        self.cards_layout.addStretch()
+
+    def sync_values(self, layers: List[LayerModel], active_layer_id: Optional[str]) -> None:
+        ref_layer = next((l for l in layers if l.is_reference), layers[0] if layers else None)
+        ref_scale = ref_layer.drawing_scale if ref_layer else 100.0
+        for layer in layers:
+            card = self._cards.get(layer.id)
+            if card is not None:
+                card.sync_from_model(ref_scale, layer.id == active_layer_id)
