@@ -593,9 +593,208 @@ def test_floating_progress_card_and_icon_assets() -> None:
             mgr.close_all()
 
 
+def _create_multipage_cad_pdf(path: str, page_sizes_mm: list, color_rgb=(0.0, 0.0, 0.0)) -> None:
+    doc = fitz.open()
+    for idx, (w_mm, h_mm) in enumerate(page_sizes_mm):
+        w_pt = w_mm * PT_PER_MM
+        h_pt = h_mm * PT_PER_MM
+        page = doc.new_page(width=w_pt, height=h_pt)
+        ocg = doc.add_ocg(f"CAD-SRC-P{idx + 1}", on=True)
+        sh = page.new_shape()
+        sh.draw_line(fitz.Point(w_pt * 0.15, h_pt * 0.25), fitz.Point(w_pt * 0.85, h_pt * 0.25))
+        sh.draw_line(fitz.Point(w_pt * 0.50, h_pt * 0.15), fitz.Point(w_pt * 0.50, h_pt * 0.85))
+        sh.finish(color=color_rgb, width=1.6, oc=ocg)
+        sh.commit()
+    doc.save(path)
+    doc.close()
+
+
+def test_batch_overlay_engine_and_dialog() -> None:
+    from PySide6.QtWidgets import QApplication
+    from pdf_overlay.batch_dialog import BatchOverlayDialog
+    from pdf_overlay.batch_engine import (
+        BatchConfig,
+        recommended_worker_count,
+        run_single_pair_job,
+        scan_batch_pairs,
+        write_batch_report_txt,
+    )
+    from pdf_overlay.pdf_exporter import export_overlay_pair_pdf
+
+    assert recommended_worker_count(1) == 1
+    assert 1 <= recommended_worker_count(1000) <= 6
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # --- 1. Mode 1: Single folder with _A / _B suffixes + recursive subfolder + unmatched ---
+        in_single = os.path.join(tmp, "SingleIn")
+        sub_dir = os.path.join(in_single, "Level2")
+        out_single = os.path.join(tmp, "SingleOut")
+        os.makedirs(sub_dir, exist_ok=True)
+
+        _create_multipage_cad_pdf(os.path.join(in_single, "A101_A.pdf"), [(297, 210), (297, 210)])
+        _create_multipage_cad_pdf(os.path.join(in_single, "A101_B.pdf"), [(297, 210)])  # 2 vs 1 page mismatch!
+        _create_multipage_cad_pdf(os.path.join(sub_dir, "A201_a.pdf"), [(210, 297)])  # lowercase suffix
+        _create_multipage_cad_pdf(os.path.join(sub_dir, "A201_b.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(in_single, "Solo_A.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(in_single, "Notes.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(in_single, "Old_overlay.pdf"), [(210, 297)])  # must be ignored
+
+        cfg1 = BatchConfig(
+            mode="single_folder",
+            input_dir_1=in_single,
+            suffix_a="_A",
+            suffix_b="_B",
+            output_dir=out_single,
+            recursive=True,
+            overwrite=False,
+            export_mode="vector_ocg",
+        )
+        scan1 = scan_batch_pairs(cfg1)
+        assert len(scan1.pairs) == 2, f"Expected 2 pairs, got {scan1.pairs}"
+        assert len(scan1.unmatched) == 2, f"Expected 2 unmatched (Solo_A + Notes), got {scan1.unmatched}"
+        p_a101 = next(p for p in scan1.pairs if p.base_name == "A101")
+        assert p_a101.layer1_name == "A101_A" and p_a101.layer2_name == "A101_B"
+        assert p_a101.output_path == os.path.join(out_single, "A101_overlay.pdf")
+        p_a201 = next(p for p in scan1.pairs if p.base_name == "A201")
+        assert p_a201.output_path == os.path.join(out_single, "Level2", "A201_overlay.pdf")
+
+        # Swap flips file order and layer names
+        cfg1_swap = BatchConfig(
+            mode="single_folder",
+            input_dir_1=in_single,
+            suffix_a="_A",
+            suffix_b="_B",
+            output_dir=out_single,
+            recursive=True,
+            swapped=True,
+        )
+        scan1_swap = scan_batch_pairs(cfg1_swap)
+        p_a101_sw = next(p for p in scan1_swap.pairs if p.base_name == "A101")
+        assert p_a101_sw.layer1_name == "A101_B" and p_a101_sw.layer2_name == "A101_A"
+
+        # Execute multi-page vector_ocg job (2 pages vs 1 page -> 2 pages + warning + 2 clean OCGs)
+        res_list = []
+        for p in scan1.pairs:
+            payload = {
+                "base_name": p.base_name,
+                "rel_output": os.path.relpath(p.output_path, out_single),
+                "file1_path": p.file1_path,
+                "file2_path": p.file2_path,
+                "layer1_name": p.layer1_name,
+                "layer2_name": p.layer2_name,
+                "output_path": p.output_path,
+                "overwrite": False,
+                "color1": "#e52521",
+                "color2": "#0066ff",
+                "keep_original_color1": False,
+                "keep_original_color2": False,
+                "export_mode": "vector_ocg",
+                "dpi": 200,
+                "blend_mode": "multiply",
+                "enhance_thin_lines": True,
+            }
+            res_list.append(run_single_pair_job(payload))
+
+        r_a101 = next(r for r in res_list if r.base_name == "A101")
+        assert r_a101.status == "ok" and r_a101.pages == 2 and r_a101.pages_1 == 2 and r_a101.pages_2 == 1
+        assert "mismatch" in r_a101.warning.lower()
+
+        doc = fitz.open(p_a101.output_path)
+        try:
+            assert len(doc) == 2
+            ocg_names = [v["name"] for v in doc.get_ocgs().values()]
+            assert ocg_names == ["A101_A", "A101_B"], f"Expected 2 clean OCGs, got {ocg_names}"
+            # Verify turning OFF both OCGs produces pure white on page 0
+            ui = doc.layer_ui_configs()
+            for c in ui:
+                doc.set_layer_ui_config(c["number"], 2)  # OFF
+            pix = doc[0].get_pixmap(dpi=72, alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape((pix.height, pix.width, 3))
+            assert int(arr.min()) >= 253, "Turning off both batch OCG layers should hide all content!"
+        finally:
+            doc.close()
+
+        # Skip / Resume when overwrite=False, and re-run when overwrite=True (raster_ocg)
+        skip_res = run_single_pair_job({
+            "base_name": p_a101.base_name,
+            "rel_output": "A101_overlay.pdf",
+            "file1_path": p_a101.file1_path,
+            "file2_path": p_a101.file2_path,
+            "layer1_name": p_a101.layer1_name,
+            "layer2_name": p_a101.layer2_name,
+            "output_path": p_a101.output_path,
+            "overwrite": False,
+            "color1": "#e52521",
+            "color2": "#0066ff",
+            "export_mode": "raster_ocg",
+            "dpi": 150,
+            "blend_mode": "multiply",
+            "enhance_thin_lines": True,
+        })
+        assert skip_res.status == "skipped"
+
+        pages_r, n1_r, n2_r = export_overlay_pair_pdf(
+            file1_path=p_a101.file1_path,
+            file2_path=p_a101.file2_path,
+            output_path=os.path.join(out_single, "A101_raster_test.pdf"),
+            layer1_name="Rev_Old",
+            layer2_name="Rev_New",
+            export_mode="raster_ocg",
+            dpi=150,
+        )
+        assert (pages_r, n1_r, n2_r) == (2, 2, 1)
+
+        # Report generation
+        rep_path = write_batch_report_txt(out_single, cfg1, scan1, res_list, elapsed_sec=1.5)
+        assert os.path.exists(rep_path)
+        rep_txt = open(rep_path, "r", encoding="utf-8").read()
+        assert "Solo_A.pdf" in rep_txt and "Notes.pdf" in rep_txt
+        assert "PAGE COUNT MISMATCH" in rep_txt
+
+        # --- 2. Mode 2: Two separate folders matched by identical relative path ---
+        dir_r1 = os.path.join(tmp, "Rev_1")
+        dir_r2 = os.path.join(tmp, "Rev_2")
+        out_two = os.path.join(tmp, "TwoOut")
+        os.makedirs(os.path.join(dir_r1, "Sub"), exist_ok=True)
+        os.makedirs(os.path.join(dir_r2, "Sub"), exist_ok=True)
+        _create_multipage_cad_pdf(os.path.join(dir_r1, "Sub", "S101.pdf"), [(297, 210)])
+        _create_multipage_cad_pdf(os.path.join(dir_r2, "Sub", "S101.pdf"), [(297, 210)])
+        _create_multipage_cad_pdf(os.path.join(dir_r1, "Only1.pdf"), [(297, 210)])
+        _create_multipage_cad_pdf(os.path.join(dir_r2, "Only2.pdf"), [(297, 210)])
+
+        cfg2 = BatchConfig(
+            mode="two_folders",
+            input_dir_1=dir_r1,
+            input_dir_2=dir_r2,
+            output_dir=out_two,
+            recursive=True,
+        )
+        scan2 = scan_batch_pairs(cfg2)
+        assert len(scan2.pairs) == 1 and len(scan2.unmatched) == 2
+        assert scan2.pairs[0].layer1_name == "Rev_1" and scan2.pairs[0].layer2_name == "Rev_2"
+
+        # --- 3. Headless GUI smoke test for BatchOverlayDialog ---
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dlg = BatchOverlayDialog(initial_config=cfg1)
+        assert dlg.tbl_matched.rowCount() == 2
+        assert dlg.tbl_unmatched.rowCount() == 2
+        assert dlg.btn_start.isEnabled()
+        # Swap button flips order and colors
+        orig_c1, orig_c2 = dlg._color1, dlg._color2
+        dlg.btn_swap.click()
+        app.processEvents()
+        assert dlg._swapped is True
+        assert dlg._color1 == orig_c2 and dlg._color2 == orig_c1
+        built_cfg, built_scan = dlg.get_config_and_scan()
+        assert built_cfg.swapped is True and len(built_scan.pairs) == 2
+        dlg.close()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
     test_ortho_projection_and_snap_priority()
     test_associative_dim_and_nested_ocg()
     test_floating_progress_card_and_icon_assets()
+    test_batch_overlay_engine_and_dialog()
     test_gui_smoke()

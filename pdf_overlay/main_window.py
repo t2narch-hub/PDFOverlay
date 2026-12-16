@@ -5,8 +5,8 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from PySide6.QtCore import QPoint, Qt, QThread, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -37,6 +37,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .batch_dialog import BatchOverlayDialog, BatchOverlayWorker
+from .batch_engine import BatchConfig, BatchScanResult
 from .canvas_view import OverlayCanvasView
 from .layer_panel import LayerPanel, _format_scale, _parse_scale_text
 from .models import DEFAULT_COLORS, DimensionItem, LayerModel, MM_PER_PT, ProjectTabState, STANDARD_SCALES, TextNoteItem
@@ -44,7 +46,7 @@ from .page_picker_dialog import pick_pdf_pages
 from .pdf_engine import PDFDocumentManager
 from .pdf_exporter import ExportCancelledError, export_layered_pdf
 from .resources import qss_url, resource_path
-from .ui_widgets import CenteredVectorButton, ChromeTabBar, FloatingProgressCard, FluentComboBox, FluentMenu
+from .ui_widgets import CenteredVectorButton, ChromeTabBar, FloatingProgressCard, FluentComboBox, FluentMenu, format_duration
 
 
 class ExportWorker(QThread):
@@ -543,6 +545,8 @@ class MainWindow(QMainWindow):
         self._redo_stack: List[Tuple[Any, ...]] = []
 
         self._export_worker: Optional[ExportWorker] = None
+        self._batch_worker: Optional[BatchOverlayWorker] = None
+        self._last_batch_config: Optional[BatchConfig] = None
         self._progress_dlg: Optional[QProgressDialog] = None
 
         self._build_ui()
@@ -1015,6 +1019,11 @@ class MainWindow(QMainWindow):
         act_export.triggered.connect(self.export_pdf_dialog)
         m_file.addAction(act_export)
 
+        act_batch = QAction("Batch Overlay (Pairs)...", self)
+        act_batch.setShortcut(QKeySequence("Ctrl+Shift+B"))
+        act_batch.triggered.connect(self.open_batch_overlay_dialog)
+        m_file.addAction(act_batch)
+
         m_file.addSeparator()
         act_clear = QAction("Clear Current Tab", self)
         act_clear.triggered.connect(self.clear_all)
@@ -1197,6 +1206,14 @@ class MainWindow(QMainWindow):
         self.btn_export.setObjectName("SuccessBtn")
         self.btn_export.clicked.connect(self.export_pdf_dialog)
         tb.addWidget(self.btn_export)
+
+        self.btn_batch_overlay = QPushButton("Batch Overlay")
+        self.btn_batch_overlay.setObjectName("BatchBtn")
+        self.btn_batch_overlay.setToolTip(
+            "Batch overlay 1,000+ PDF drawing pairs automatically in the background (Ctrl+Shift+B)"
+        )
+        self.btn_batch_overlay.clicked.connect(self.open_batch_overlay_dialog)
+        tb.addWidget(self.btn_batch_overlay)
 
         tb.addSeparator()
 
@@ -1461,6 +1478,10 @@ class MainWindow(QMainWindow):
                 background: #16a34a; color: #ffffff; border-color: #16a34a; font-weight: 600;
             }}
             QPushButton#SuccessBtn:hover {{ background: #15803d; border-color: #15803d; }}
+            QPushButton#BatchBtn {{
+                background: #4f46e5; color: #ffffff; border-color: #4f46e5; font-weight: 600;
+            }}
+            QPushButton#BatchBtn:hover {{ background: #4338ca; border-color: #4338ca; }}
             QPushButton#TogglePill {{
                 height: 24px;
                 padding: 0 8px;
@@ -2727,6 +2748,17 @@ class MainWindow(QMainWindow):
     # --- Export Layered PDF ---
 
     def export_pdf_dialog(self) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Batch Overlay Running",
+                "A Batch Overlay job is currently running in the background.\n"
+                "Please wait for it to finish or cancel it before exporting.",
+            )
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            QMessageBox.information(self, "Export PDF", "A PDF export is already in progress.")
+            return
         if not self.layers:
             QMessageBox.information(self, "Export PDF", "Please add at least 1 PDF file first.")
             return
@@ -2794,6 +2826,7 @@ class MainWindow(QMainWindow):
         )
 
         self.btn_export.setEnabled(False)
+        self.btn_batch_overlay.setEnabled(False)
 
         worker_doc_mgr = PDFDocumentManager()
         self._export_worker = ExportWorker(
@@ -2823,6 +2856,9 @@ class MainWindow(QMainWindow):
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.request_cancel()
             self.set_status("Cancelling PDF export...")
+        elif self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.request_cancel()
+            self.set_status("Cancelling Batch Overlay (stopping after active pairs)...")
 
     def _on_export_progress(self, cur: int, tot: int, msg: str) -> None:
         self.progress_card.update_progress(cur, max(1, tot), detail=msg)
@@ -2832,6 +2868,7 @@ class MainWindow(QMainWindow):
         worker_doc_mgr.close_all()
         elapsed = self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
         self.set_status(f"PDF export cancelled after {elapsed:.1f}s.")
 
@@ -2849,6 +2886,7 @@ class MainWindow(QMainWindow):
         worker_doc_mgr.close_all()
         elapsed = self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
 
         mode_lbl = mode_lbl or self.cmb_export_mode.currentText()
@@ -2884,17 +2922,147 @@ class MainWindow(QMainWindow):
 
         clicked = box.clickedButton()
         if clicked == btn_open:
-            os.startfile(path)
+            self._open_local_path(path)
         elif clicked == btn_folder:
-            os.startfile(os.path.dirname(path))
+            self._open_local_path(os.path.dirname(path))
 
     def _on_export_failed(self, err: str, worker_doc_mgr: PDFDocumentManager) -> None:
         worker_doc_mgr.close_all()
         self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
         self.set_status("Export failed.")
         QMessageBox.critical(self, "Export Error", f"Failed to export PDF:\n\n{err}")
+
+    # --- Batch Overlay (Pairs) ---
+
+    def _open_local_path(self, path: str) -> None:
+        if not path or not os.path.exists(path):
+            return
+        if hasattr(os, "startfile"):
+            os.startfile(path)
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def open_batch_overlay_dialog(self) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Batch Overlay Running",
+                "A Batch Overlay job is already running in the background.\n"
+                "Monitor progress in the Floating Progress Card or click Cancel to stop it.",
+            )
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Export Running",
+                "Please wait for the current PDF export to finish before starting Batch Overlay.",
+            )
+            return
+
+        dlg = BatchOverlayDialog(initial_config=self._last_batch_config, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        config, scan = dlg.get_config_and_scan()
+        self._last_batch_config = config
+        if not scan.pairs:
+            return
+        self._start_batch_overlay(config, scan)
+
+    def _start_batch_overlay(self, config: BatchConfig, scan: BatchScanResult) -> None:
+        total = len(scan.pairs)
+        self.btn_batch_overlay.setEnabled(False)
+        self.btn_export.setEnabled(False)
+        self.progress_card.start(
+            "Batch Overlay",
+            total=max(1, total),
+            detail=f"Starting multi-core workers ({total} pairs)...",
+            cancellable=True,
+        )
+        self.set_status(f"Batch Overlay started: {total} pair(s) -> {config.output_dir}")
+
+        self._batch_worker = BatchOverlayWorker(config=config, scan=scan, parent=self)
+        self._batch_worker.progress.connect(self._on_batch_progress)
+        self._batch_worker.finished_batch.connect(self._on_batch_done)
+        self._batch_worker.start()
+
+    def _on_batch_progress(self, done: int, total: int, detail: str) -> None:
+        self.progress_card.update_progress(done, max(1, total), detail=detail)
+        self.set_status(f"Batch Overlay ({done}/{total}): {detail}")
+
+    def _on_batch_done(self, summary: Dict[str, Any]) -> None:
+        self.progress_card.finish()
+        self.btn_batch_overlay.setEnabled(True)
+        self.btn_export.setEnabled(True)
+        self._batch_worker = None
+
+        total = int(summary.get("total", 0))
+        ok_cnt = int(summary.get("ok", 0))
+        skip_cnt = int(summary.get("skipped", 0))
+        err_cnt = int(summary.get("errors", 0))
+        warn_cnt = int(summary.get("warnings", 0))
+        unm_cnt = int(summary.get("unmatched", 0))
+        elapsed = float(summary.get("elapsed", 0.0))
+        cancelled = bool(summary.get("cancelled", False))
+        out_dir = str(summary.get("output_dir", ""))
+        report_path = str(summary.get("report_path", ""))
+        workers = int(summary.get("workers", 1))
+
+        status_word = "Cancelled" if cancelled else "Complete"
+        self.set_status(
+            f"Batch Overlay {status_word} in {format_duration(elapsed)}: "
+            f"{ok_cnt} created, {skip_cnt} skipped, {err_cnt} errors, {unm_cnt} unmatched."
+        )
+
+        title = "Batch Overlay Cancelled" if cancelled else "Batch Overlay Complete"
+        headline = (
+            "Batch Overlay was cancelled early."
+            if cancelled
+            else "Batch Overlay finished!"
+        )
+        warn_line = (
+            f"<br><b>Page-Count Warnings:</b> {warn_cnt} (see report)"
+            if warn_cnt
+            else ""
+        )
+        report_line = (
+            f"<br><b>Report:</b> {os.path.basename(report_path)}"
+            if report_path and os.path.exists(report_path)
+            else ""
+        )
+
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(
+            QMessageBox.Icon.Warning
+            if (cancelled or err_cnt > 0)
+            else QMessageBox.Icon.Information
+        )
+        box.setText(
+            f"<b>{headline}</b><br><br>"
+            f"<b>Created:</b> {ok_cnt} / {total} pair(s)<br>"
+            f"<b>Skipped (Existing):</b> {skip_cnt}<br>"
+            f"<b>Unmatched (Skipped):</b> {unm_cnt}<br>"
+            f"<b>Errors:</b> {err_cnt}"
+            f"{warn_line}<br>"
+            f"<b>Time:</b> {format_duration(elapsed)} ({workers} worker process(es))<br>"
+            f"<b>Output Folder:</b> {out_dir}"
+            f"{report_line}"
+        )
+        btn_folder = box.addButton("Open Output Folder", QMessageBox.ButtonRole.AcceptRole)
+        btn_report = None
+        if report_path and os.path.exists(report_path):
+            btn_report = box.addButton("Open Report (.txt)", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_folder:
+            self._open_local_path(out_dir)
+        elif btn_report is not None and clicked == btn_report:
+            self._open_local_path(report_path)
 
     # --- Help & About Dialogs ---
 
@@ -2971,6 +3139,27 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
+        running_batch = self._batch_worker is not None and self._batch_worker.isRunning()
+        running_export = self._export_worker is not None and self._export_worker.isRunning()
+        if running_batch or running_export:
+            reply = QMessageBox.question(
+                self,
+                "Background Job Running",
+                "A PDF export / Batch Overlay job is still running in the background.\n\n"
+                "Cancel the job and exit?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            if running_batch and self._batch_worker is not None:
+                self._batch_worker.request_cancel()
+                self._batch_worker.wait(3000)
+            if running_export and self._export_worker is not None:
+                self._export_worker.request_cancel()
+                self._export_worker.wait(3000)
+
         for idx in range(len(self._tabs)):
             if not self._confirm_close_tab(idx):
                 event.ignore()

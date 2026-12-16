@@ -915,3 +915,223 @@ def export_layered_pdf(
     out_doc.close()
 
     return (exported_count, sheet_w_pt / PT_PER_MM, sheet_h_pt / PT_PER_MM)
+
+
+def export_overlay_pair_pdf(
+    file1_path: str,
+    file2_path: str,
+    output_path: str,
+    layer1_name: str,
+    layer2_name: str,
+    color1: str = "#e52521",
+    color2: str = "#0066ff",
+    keep_original_color1: bool = False,
+    keep_original_color2: bool = False,
+    export_mode: str = "vector_ocg",  # "vector_ocg" or "raster_ocg"
+    dpi: int = 300,
+    blend_mode: str = "multiply",
+    enhance_thin_lines: bool = True,
+) -> Tuple[int, int, int]:
+    """
+    Overlay a pair of PDFs (single-page or multi-page) page-by-page into ONE clean
+    multi-page layered OCG PDF with automatic Fit Page-to-Page alignment.
+    Uses atomic temp-file replacement so interrupted batch runs never leave corrupt outputs.
+
+    Returns: (pages_exported, page_count_1, page_count_2)
+    """
+    import os
+
+    doc_mgr = PDFDocumentManager()
+    out_doc: Optional[fitz.Document] = None
+    tmp_path = output_path + ".tmp"
+    try:
+        doc1 = doc_mgr.open_document(file1_path)
+        doc2 = doc_mgr.open_document(file2_path)
+        n1 = len(doc1)
+        n2 = len(doc2)
+        total_pages = max(n1, n2)
+        if total_pages == 0:
+            raise ValueError("Both input PDFs have 0 pages.")
+
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        out_doc = fitz.open()
+        ocg1_xref = out_doc.add_ocg(layer1_name.strip() or "Layer_1", on=True)
+        ocg2_xref = out_doc.add_ocg(layer2_name.strip() or "Layer_2", on=True)
+
+        for p_idx in range(total_pages):
+            has1 = p_idx < n1
+            has2 = p_idx < n2
+
+            ref_rect = doc1[p_idx].rect if has1 else doc2[p_idx].rect
+            sheet_w_pt = max(1.0, float(ref_rect.width))
+            sheet_h_pt = max(1.0, float(ref_rect.height))
+
+            out_page = out_doc.new_page(width=sheet_w_pt, height=sheet_h_pt)
+            bg = out_page.new_shape()
+            bg.draw_rect(fitz.Rect(0, 0, sheet_w_pt, sheet_h_pt))
+            bg.finish(color=None, fill=(1.0, 1.0, 1.0))
+            bg.commit()
+
+            sides: List[Tuple[int, str, fitz.Document, int, str, bool]] = []
+            if has1:
+                sides.append((0, file1_path, doc1, ocg1_xref, color1, keep_original_color1))
+            if has2:
+                sides.append((1, file2_path, doc2, ocg2_xref, color2, keep_original_color2))
+
+            for side_idx, fpath, src_doc, ocg_xref, col_hex, keep_orig in sides:
+                src_rect = src_doc[p_idx].rect
+                src_w = max(1.0, float(src_rect.width))
+                src_h = max(1.0, float(src_rect.height))
+
+                if side_idx == 0 and has1:
+                    eff_scale = 1.0
+                    dx_pt = 0.0
+                    dy_pt = 0.0
+                else:
+                    eff_scale = min(sheet_w_pt / src_w, sheet_h_pt / src_h)
+                    dx_pt = (sheet_w_pt - src_w * eff_scale) * 0.5
+                    dy_pt = (sheet_h_pt - src_h * eff_scale) * 0.5
+
+                gs_name = f"GS_P{p_idx}_L{side_idx}"
+                _register_extgstate(out_doc, out_page, gs_name, blend_mode, 1.0)
+
+                if export_mode == "vector_ocg":
+                    recolor_hex = None if keep_orig else col_hex
+                    clean_doc = _prepare_clean_single_page_doc(
+                        src_doc, p_idx, recolor_hex=recolor_hex, enhance_thin_lines=enhance_thin_lines
+                    )
+                    try:
+                        before_contents = list(out_page.get_contents())
+                        out_page.show_pdf_page(
+                            fitz.Rect(0, sheet_h_pt - src_h, src_w, sheet_h_pt),
+                            clean_doc,
+                            0,
+                            oc=ocg_xref,
+                            keep_proportion=False,
+                            overlay=True,
+                        )
+                        after_contents = list(out_page.get_contents())
+                        new_xrefs = [x for x in after_contents if x not in before_contents]
+                        if new_xrefs:
+                            c_xref = new_xrefs[-1]
+                            raw_stream = out_doc.xref_stream(c_xref).decode("latin1")
+                            fm_match = re.search(r"(/\S+)\s+Do", raw_stream)
+                            if fm_match:
+                                fm_name = fm_match.group(1)
+                                # Exact PDF Y-up scale + center offset transform (rotation=0, flip=False)
+                                a = eff_scale
+                                d = eff_scale
+                                e = dx_pt
+                                f = sheet_h_pt - dy_pt - eff_scale * src_h
+                                new_stream = (
+                                    f"q\n"
+                                    f"/{gs_name} gs\n"
+                                    f"{a:.6f} 0.000000 0.000000 {d:.6f} {e:.6f} {f:.6f} cm\n"
+                                    f"{fm_name} Do\n"
+                                    f"Q\n"
+                                ).encode("latin1")
+                                out_doc.update_stream(c_xref, new_stream)
+                            else:
+                                wrapped = f"q /{gs_name} gs\n{raw_stream}\nQ\n".encode("latin1")
+                                out_doc.update_stream(c_xref, wrapped)
+                    finally:
+                        clean_doc.close()
+                else:
+                    src_render_dpi = int(round(max(dpi, min(dpi * 1.4, dpi / max(0.35, min(1.0, eff_scale))))))
+                    max_dim_pt = max(src_w, src_h)
+                    max_allowed_dpi = int((15000 * 72.0) / max(1.0, max_dim_pt))
+                    src_render_dpi = max(150, min(src_render_dpi, max_allowed_dpi, 600))
+
+                    rgb = doc_mgr.render_page_rgb_array(fpath, p_idx, dpi=src_render_dpi, use_cache=False)
+                    buf = io.BytesIO()
+                    if keep_orig:
+                        white_rgb = recolor_rgb_on_white(
+                            rgb,
+                            hex_color=col_hex,
+                            opacity_pct=100,
+                            enhance_thin_lines=enhance_thin_lines,
+                            keep_original_color=True,
+                        )
+                        src_pil = Image.fromarray(white_rgb, mode="RGB")
+                        transformed = transform_image_to_sheet(
+                            src_img=src_pil,
+                            layer_dpi=src_render_dpi,
+                            target_dpi=dpi,
+                            sheet_w_pt=sheet_w_pt,
+                            sheet_h_pt=sheet_h_pt,
+                            eff_scale=eff_scale,
+                            rotation_deg=0.0,
+                            dx_pt=dx_pt,
+                            dy_pt=dy_pt,
+                            fillcolor=(255, 255, 255),
+                        )
+                        if transformed is None:
+                            continue
+                        pil_img, rect_pt = transformed
+                        pil_img.save(buf, format="JPEG", quality=88, optimize=True)
+                    else:
+                        ink_u8 = rgb_to_ink_gray(
+                            rgb,
+                            opacity_pct=100,
+                            enhance_thin_lines=enhance_thin_lines,
+                        )
+                        ink_pil = Image.fromarray(ink_u8, mode="L")
+                        transformed = transform_image_to_sheet(
+                            src_img=ink_pil,
+                            layer_dpi=src_render_dpi,
+                            target_dpi=dpi,
+                            sheet_w_pt=sheet_w_pt,
+                            sheet_h_pt=sheet_h_pt,
+                            eff_scale=eff_scale,
+                            rotation_deg=0.0,
+                            dx_pt=dx_pt,
+                            dy_pt=dy_pt,
+                            fillcolor=0,
+                        )
+                        if transformed is None:
+                            continue
+                        ink_sheet_img, rect_pt = transformed
+                        p_img = ink_mask_to_indexed_png_image(ink_sheet_img, hex_color=col_hex, levels=16)
+                        p_img.save(buf, format="PNG", optimize=True, compress_level=9)
+
+                    img_bytes = buf.getvalue()
+                    before_contents = list(out_page.get_contents())
+                    out_page.insert_image(
+                        fitz.Rect(*rect_pt),
+                        stream=img_bytes,
+                        oc=ocg_xref,
+                        keep_proportion=False,
+                        overlay=True,
+                    )
+                    after_contents = list(out_page.get_contents())
+                    new_xrefs = [x for x in after_contents if x not in before_contents]
+                    if new_xrefs:
+                        c_xref = new_xrefs[-1]
+                        raw = out_doc.xref_stream(c_xref)
+                        wrapped = f"q /{gs_name} gs\n".encode("latin1") + raw + b"\nQ\n"
+                        out_doc.update_stream(c_xref, wrapped)
+
+        try:
+            out_doc.subset_fonts()
+        except Exception:
+            pass
+        out_doc.save(tmp_path, garbage=3, deflate=True)
+        out_doc.close()
+        out_doc = None
+        os.replace(tmp_path, output_path)
+        return (total_pages, n1, n2)
+    finally:
+        if out_doc is not None:
+            try:
+                out_doc.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        doc_mgr.close_all()
