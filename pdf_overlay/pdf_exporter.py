@@ -19,6 +19,11 @@ from .pdf_engine import (
 )
 
 ProgressCallback = Optional[Callable[[int, int, str], None]]
+CancelCheck = Optional[Callable[[], bool]]
+
+
+class ExportCancelledError(Exception):
+    """Raised when the user cancels a running PDF export."""
 
 
 def _strip_oc_bdc_emc(stream_bytes: bytes) -> bytes:
@@ -600,6 +605,7 @@ def export_layered_pdf(
     export_dimensions: bool = True,
     text_notes: Optional[List[TextNoteItem]] = None,
     progress_cb: ProgressCallback = None,
+    cancel_check: CancelCheck = None,
 ) -> Tuple[int, float, float]:
     """
     Export overlaid architectural PDF where EVERY imported PDF becomes ONE clean
@@ -644,6 +650,9 @@ def export_layered_pdf(
     exported_layer_entries: List[Tuple[LayerModel, int, str]] = []
 
     for idx, layer in enumerate(target_layers):
+        if cancel_check and cancel_check():
+            out_doc.close()
+            raise ExportCancelledError("Export cancelled by user.")
         if progress_cb:
             progress_cb(idx, total_steps, f"Exporting layer ({idx + 1}/{len(target_layers)}): {layer.layer_name}")
 
@@ -821,6 +830,12 @@ def export_layered_pdf(
                 out_doc.update_stream(c_xref, wrapped)
             exported_count += 1
             exported_layer_entries.append((layer, ocg_xref, ocg_name))
+        if progress_cb:
+            progress_cb(idx + 1, total_steps, f"Finished layer ({idx + 1}/{len(target_layers)}): {layer.layer_name}")
+
+    if cancel_check and cancel_check():
+        out_doc.close()
+        raise ExportCancelledError("Export cancelled by user.")
 
     # Export Dimensions: layer-anchored dims become nested child OCGs inside their parent PDF layer;
     # unanchored / cross-layer dims export to the top-level 'Dimensions' OCG layer.

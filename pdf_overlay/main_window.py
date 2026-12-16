@@ -42,14 +42,15 @@ from .layer_panel import LayerPanel, _format_scale, _parse_scale_text
 from .models import DEFAULT_COLORS, DimensionItem, LayerModel, MM_PER_PT, ProjectTabState, STANDARD_SCALES, TextNoteItem
 from .page_picker_dialog import pick_pdf_pages
 from .pdf_engine import PDFDocumentManager
-from .pdf_exporter import export_layered_pdf
+from .pdf_exporter import ExportCancelledError, export_layered_pdf
 from .resources import qss_url, resource_path
-from .ui_widgets import CenteredVectorButton, ChromeTabBar, FluentComboBox, FluentMenu
+from .ui_widgets import CenteredVectorButton, ChromeTabBar, FloatingProgressCard, FluentComboBox, FluentMenu
 
 
 class ExportWorker(QThread):
     progress = Signal(int, int, str)
     finished_ok = Signal(int, float, float, str)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(
@@ -78,6 +79,10 @@ class ExportWorker(QThread):
         self.enhance_thin_lines = enhance_thin_lines
         self.include_hidden_layers = include_hidden_layers
         self.export_dimensions = export_dimensions
+        self._cancel_flag = False
+
+    def request_cancel(self) -> None:
+        self._cancel_flag = True
 
     def run(self) -> None:
         try:
@@ -94,8 +99,11 @@ class ExportWorker(QThread):
                 include_hidden_layers=self.include_hidden_layers,
                 export_dimensions=self.export_dimensions,
                 progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+                cancel_check=lambda: self._cancel_flag,
             )
             self.finished_ok.emit(count, w_mm, h_mm, self.output_path)
+        except ExportCancelledError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -575,6 +583,9 @@ class MainWindow(QMainWindow):
         self.canvas.dimensions = self.dimensions
         self.canvas.text_notes = self.text_notes
 
+        self.progress_card = FloatingProgressCard(self.canvas)
+        self.progress_card.cancel_requested.connect(self._on_progress_cancel_requested)
+
         # Multi-project Google Chrome Light Tab Bar Strip (Option A)
         self.tab_strip = _TabStripWidget()
         self.tab_strip.setObjectName("ProjectTabStrip")
@@ -769,9 +780,27 @@ class MainWindow(QMainWindow):
             self._syncing_tab_ui = False
 
         # Lazily rebuild preview images for visible layers if cleared (e.g. after Preview DPI change)
-        for layer in self.layers:
-            if layer.visible and layer.id not in self.canvas._layer_images:
-                self.canvas.rebuild_layer_image(layer)
+        to_rebuild = [l for l in self.layers if l.visible and l.id not in self.canvas._layer_images]
+        if to_rebuild:
+            self.progress_card.start(
+                f"Rendering {self.canvas.preview_dpi} DPI Preview",
+                total=len(to_rebuild),
+                detail=f"Preparing {to_rebuild[0].layer_name}...",
+                cancellable=False,
+            )
+            try:
+                for i, layer in enumerate(to_rebuild):
+                    self.progress_card.update_progress(
+                        i, len(to_rebuild), detail=f"Rendering preview: {layer.layer_name}"
+                    )
+                    QApplication.processEvents()
+                    self.canvas.rebuild_layer_image(layer)
+                    self.progress_card.update_progress(
+                        i + 1, len(to_rebuild), detail=f"Rendered: {layer.layer_name}"
+                    )
+                    QApplication.processEvents()
+            finally:
+                self.progress_card.finish()
 
         self.canvas.sync_anchored_dimensions()
         self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
@@ -1666,7 +1695,8 @@ class MainWindow(QMainWindow):
 
     def load_pdf_files(self, file_paths: List[str]) -> None:
         was_empty = len(self.layers) == 0
-        added = 0
+        # Phase 1: Open documents & resolve multi-page selections before starting the progress timer
+        pending_items: List[Tuple[str, int, int]] = []  # (fpath, page_count, page_idx)
         for fpath in file_paths:
             try:
                 doc = self.doc_manager.open_document(fpath)
@@ -1684,10 +1714,33 @@ class MainWindow(QMainWindow):
                         continue
                     pages_to_add = picked
 
-                base_name = os.path.basename(fpath)
-                stem = os.path.splitext(base_name)[0]
-
                 for p_idx in pages_to_add:
+                    pending_items.append((fpath, page_count, p_idx))
+            except Exception as exc:
+                QMessageBox.warning(self, "Error Opening PDF", f"Could not open:\n{fpath}\n\n{exc}")
+
+        if not pending_items:
+            return
+
+        # Phase 2: Render preview + build vector OSNAP index with live FloatingProgressCard (Elapsed + ETA)
+        added = 0
+        total_items = len(pending_items)
+        cancelled = False
+        self.progress_card.start(
+            "Loading PDFs",
+            total=total_items,
+            detail=f"Preparing {os.path.basename(pending_items[0][0])}...",
+            cancellable=(total_items > 1),
+        )
+        QApplication.processEvents()
+        try:
+            for step_idx, (fpath, page_count, p_idx) in enumerate(pending_items):
+                if self.progress_card.is_cancelled:
+                    cancelled = True
+                    break
+                try:
+                    base_name = os.path.basename(fpath)
+                    stem = os.path.splitext(base_name)[0]
                     w_pt, h_pt = self.doc_manager.get_page_size(fpath, p_idx)
                     is_ref = len(self.layers) == 0
                     color = DEFAULT_COLORS[len(self.layers) % len(DEFAULT_COLORS)]
@@ -1708,14 +1761,31 @@ class MainWindow(QMainWindow):
                         color=color,
                         drawing_scale=ref_scale,
                     )
+                    self.progress_card.update_progress(
+                        step_idx,
+                        total_items,
+                        detail=f"Render & OSNAP index: {layer.layer_name}",
+                    )
+                    self.set_status(f"Loading & indexing vectors ({step_idx + 1}/{total_items}): {layer.layer_name}...")
+                    QApplication.processEvents()
+                    if self.progress_card.is_cancelled:
+                        cancelled = True
+                        break
+
                     self.layers.append(layer)
                     self.active_layer_id = layer.id
-                    self.set_status(f"Loading & indexing vectors: {layer.layer_name}...")
-                    QApplication.processEvents()
                     self.canvas.rebuild_layer_image(layer)
                     added += 1
-            except Exception as exc:
-                QMessageBox.warning(self, "Error Opening PDF", f"Could not open:\n{fpath}\n\n{exc}")
+                    self.progress_card.update_progress(
+                        step_idx + 1,
+                        total_items,
+                        detail=f"Loaded: {layer.layer_name}",
+                    )
+                    QApplication.processEvents()
+                except Exception as exc:
+                    QMessageBox.warning(self, "Error Opening PDF", f"Could not open:\n{fpath}\n\n{exc}")
+        finally:
+            elapsed = self.progress_card.finish()
 
         if added > 0:
             self.canvas.active_layer_id = self.active_layer_id
@@ -1726,9 +1796,12 @@ class MainWindow(QMainWindow):
                 self.canvas.update()
             self._mark_modified(True)
             self._sync_tab_header(self._active_tab_idx)
+            cancel_note = " (cancelled remaining)" if cancelled else ""
             self.set_status(
-                f"Loaded {added} layer(s). Total: {len(self.layers)} layer(s). Vector OSNAP ready."
+                f"Loaded {added} layer(s) in {elapsed:.1f}s{cancel_note}. Total: {len(self.layers)} layer(s). Vector OSNAP ready."
             )
+        elif cancelled:
+            self.set_status("PDF import cancelled.")
 
     # --- Layer panel actions ---
 
@@ -2293,17 +2366,36 @@ class MainWindow(QMainWindow):
         if not self.layers:
             self.set_status(f"Canvas preview resolution set to {dpi} DPI.")
             return
+        visible_layers = [l for l in self.layers if l.visible]
+        if not visible_layers:
+            self.set_status(f"Canvas preview resolution set to {dpi} DPI.")
+            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.progress_card.start(
+            f"Rendering {dpi} DPI Preview",
+            total=len(visible_layers),
+            detail=f"Preparing {visible_layers[0].layer_name}...",
+            cancellable=False,
+        )
+        QApplication.processEvents()
+        elapsed = 0.0
         try:
-            visible_layers = [l for l in self.layers if l.visible]
             for idx, layer in enumerate(visible_layers):
+                self.progress_card.update_progress(
+                    idx, len(visible_layers), detail=f"Rendering {dpi} DPI: {layer.layer_name}"
+                )
                 self.set_status(f"Rendering {dpi} DPI preview ({idx + 1}/{len(visible_layers)}): {layer.layer_name}...")
                 QApplication.processEvents()
                 self.canvas.rebuild_layer_image(layer)
+                self.progress_card.update_progress(
+                    idx + 1, len(visible_layers), detail=f"Rendered: {layer.layer_name}"
+                )
+                QApplication.processEvents()
             self.canvas.update()
         finally:
+            elapsed = self.progress_card.finish()
             QApplication.restoreOverrideCursor()
-        self.set_status(f"Canvas preview resolution set to {dpi} DPI.")
+        self.set_status(f"Canvas preview resolution set to {dpi} DPI ({elapsed:.1f}s).")
 
     def _on_dim_scale_changed(self, text: str) -> None:
         if self._syncing_dim_ui:
@@ -2501,14 +2593,42 @@ class MainWindow(QMainWindow):
             self.canvas.selected_note_id = None
 
             missing: List[str] = []
-            for ld in data.get("layers", []):
-                layer = LayerModel.from_dict(ld)
-                if not os.path.exists(layer.file_path):
-                    missing.append(layer.file_path)
-                    continue
-                self.layers.append(layer)
-                if layer.visible:
-                    self.canvas.rebuild_layer_image(layer)
+            raw_layers = data.get("layers", [])
+            elapsed = 0.0
+            if raw_layers:
+                self.progress_card.start(
+                    "Opening Project",
+                    total=len(raw_layers),
+                    detail=f"Loading {os.path.basename(abs_path)}...",
+                    cancellable=False,
+                )
+                QApplication.processEvents()
+            try:
+                for idx_l, ld in enumerate(raw_layers):
+                    layer = LayerModel.from_dict(ld)
+                    if not os.path.exists(layer.file_path):
+                        missing.append(layer.file_path)
+                        if raw_layers:
+                            self.progress_card.update_progress(
+                                idx_l + 1, len(raw_layers), detail=f"Missing: {layer.layer_name}"
+                            )
+                        continue
+                    if raw_layers:
+                        self.progress_card.update_progress(
+                            idx_l, len(raw_layers), detail=f"Restoring layer: {layer.layer_name}"
+                        )
+                        QApplication.processEvents()
+                    self.layers.append(layer)
+                    if layer.visible:
+                        self.canvas.rebuild_layer_image(layer)
+                    if raw_layers:
+                        self.progress_card.update_progress(
+                            idx_l + 1, len(raw_layers), detail=f"Restored: {layer.layer_name}"
+                        )
+                        QApplication.processEvents()
+            finally:
+                if raw_layers:
+                    elapsed = self.progress_card.finish()
 
             for dd in data.get("dimensions", []):
                 self.dimensions.append(DimensionItem.from_dict(dd))
@@ -2574,7 +2694,7 @@ class MainWindow(QMainWindow):
                     self, "Missing PDF Files", "Some source PDFs were not found:\n" + "\n".join(missing)
                 )
             self.set_status(
-                f"Opened '{os.path.basename(abs_path)}' ({len(self.layers)} layers, "
+                f"Opened '{os.path.basename(abs_path)}' in {elapsed:.1f}s ({len(self.layers)} layers, "
                 f"{len(self.dimensions)} dims, {len(self.text_notes)} notes)."
             )
             return True
@@ -2665,12 +2785,13 @@ class MainWindow(QMainWindow):
         exported_dim_count = len(dims_copy) if export_dims else 0
         exported_note_count = len(notes_copy) if export_dims else 0
 
-        self._progress_dlg = QProgressDialog("Exporting layered PDF...", None, 0, len(layers_copy) + 1, self)
-        self._progress_dlg.setWindowTitle("Exporting Overlay PDF")
-        self._progress_dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
-        self._progress_dlg.setMinimumDuration(0)
-        self._progress_dlg.setValue(0)
-        self._progress_dlg.show()
+        visible_count = sum(1 for l in layers_copy if l.visible)
+        self.progress_card.start(
+            "Exporting Layered PDF",
+            total=max(1, visible_count) + 1,
+            detail="Preparing PDF layers...",
+            cancellable=True,
+        )
 
         self.btn_export.setEnabled(False)
 
@@ -2694,15 +2815,25 @@ class MainWindow(QMainWindow):
                 c, w, h, p, worker_doc_mgr, mode_lbl, exported_dim_count, exported_note_count
             )
         )
+        self._export_worker.cancelled.connect(lambda: self._on_export_cancelled(worker_doc_mgr))
         self._export_worker.failed.connect(lambda err: self._on_export_failed(err, worker_doc_mgr))
         self._export_worker.start()
 
+    def _on_progress_cancel_requested(self) -> None:
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.request_cancel()
+            self.set_status("Cancelling PDF export...")
+
     def _on_export_progress(self, cur: int, tot: int, msg: str) -> None:
-        if self._progress_dlg is not None:
-            self._progress_dlg.setMaximum(max(1, tot))
-            self._progress_dlg.setValue(cur)
-            self._progress_dlg.setLabelText(msg)
+        self.progress_card.update_progress(cur, max(1, tot), detail=msg)
         self.set_status(msg)
+
+    def _on_export_cancelled(self, worker_doc_mgr: PDFDocumentManager) -> None:
+        worker_doc_mgr.close_all()
+        elapsed = self.progress_card.finish()
+        self.btn_export.setEnabled(True)
+        self._export_worker = None
+        self.set_status(f"PDF export cancelled after {elapsed:.1f}s.")
 
     def _on_export_done(
         self,
@@ -2716,15 +2847,14 @@ class MainWindow(QMainWindow):
         exported_note_count: int = 0,
     ) -> None:
         worker_doc_mgr.close_all()
-        if self._progress_dlg is not None:
-            self._progress_dlg.close()
-            self._progress_dlg = None
+        elapsed = self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self._export_worker = None
 
         mode_lbl = mode_lbl or self.cmb_export_mode.currentText()
         size_mb = os.path.getsize(path) / (1024 * 1024)
         self.set_status(
-            f"Exported '{os.path.basename(path)}' ({count} OCG layers, {w_mm:.0f}×{h_mm:.0f} mm, {size_mb:.2f} MB)."
+            f"Exported '{os.path.basename(path)}' in {elapsed:.1f}s ({count} OCG layers, {w_mm:.0f}×{h_mm:.0f} mm, {size_mb:.2f} MB)."
         )
 
         extra_layers = []
@@ -2740,7 +2870,7 @@ class MainWindow(QMainWindow):
         box.setText(
             f"<b>Successfully exported layered PDF!</b><br><br>"
             f"<b>File:</b> {path}<br>"
-            f"<b>File Size:</b> {size_mb:.2f} MB<br>"
+            f"<b>File Size:</b> {size_mb:.2f} MB &nbsp;•&nbsp; <b>Time:</b> {elapsed:.1f}s<br>"
             f"<b>Sheet Size:</b> {w_mm:.1f} × {h_mm:.1f} mm<br>"
             f"<b>PDF Layers (OCG):</b> {count} drawing layer(s){extra_str}<br>"
             f"<b>Format:</b> {mode_lbl}<br><br>"
@@ -2760,10 +2890,9 @@ class MainWindow(QMainWindow):
 
     def _on_export_failed(self, err: str, worker_doc_mgr: PDFDocumentManager) -> None:
         worker_doc_mgr.close_all()
-        if self._progress_dlg is not None:
-            self._progress_dlg.close()
-            self._progress_dlg = None
+        self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self._export_worker = None
         self.set_status("Export failed.")
         QMessageBox.critical(self, "Export Error", f"Failed to export PDF:\n\n{err}")
 

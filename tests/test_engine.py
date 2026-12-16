@@ -518,8 +518,84 @@ def test_associative_dim_and_nested_ocg() -> None:
             mgr.close_all()
 
 
+def test_floating_progress_card_and_icon_assets() -> None:
+    import time as _time
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication, QWidget
+    from pdf_overlay.pdf_exporter import ExportCancelledError
+    from pdf_overlay.ui_widgets import FloatingProgressCard, format_duration
+
+    assert format_duration(0) == "00:00"
+    assert format_duration(65) == "01:05"
+    assert format_duration(3661) == "1:01:01"
+
+    # Verify new Option 1 app_icon.png (256x256 RGBA) and multi-size app_icon.ico
+    png_path = os.path.join(PROJECT_DIR, "assets", "app_icon.png")
+    ico_path = os.path.join(PROJECT_DIR, "assets", "app_icon.ico")
+    assert os.path.exists(png_path) and os.path.exists(ico_path)
+    im_png = Image.open(png_path)
+    assert im_png.size == (256, 256) and im_png.mode == "RGBA"
+    im_ico = Image.open(ico_path)
+    assert (256, 256) in im_ico.info.get("sizes", set())
+
+    # Verify FloatingProgressCard start/progress/ETA/cancel/finish
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    host.resize(900, 600)
+    card = FloatingProgressCard(host)
+    assert not card.isVisibleTo(host)
+
+    card.start("Loading PDFs", total=4, detail="Step 1", cancellable=True)
+    assert card.isVisibleTo(host)
+    assert card.btn_cancel.isVisibleTo(card)
+    assert card.estimate_remaining_seconds() is None  # calculating before step 1 completes
+
+    _time.sleep(0.03)
+    card.update_progress(1, 4, detail="Step 2")
+    eta = card.estimate_remaining_seconds()
+    assert eta is not None and eta > 0.0
+    assert "25%" == card.lbl_pct.text()
+    assert "Elapsed" in card.lbl_timing.text() and "Est." in card.lbl_timing.text()
+
+    card.btn_cancel.click()
+    assert card.is_cancelled
+    elapsed = card.finish()
+    assert elapsed >= 0.0
+    assert not card.isVisibleTo(host)
+    host.close()
+
+    # Verify cooperative export cancellation raises ExportCancelledError cleanly
+    with tempfile.TemporaryDirectory() as tmp:
+        p1 = os.path.join(tmp, "CancelTest.pdf")
+        create_cad_pdf_with_source_ocgs(p1, 210, 297, [50, 150], [50, 150], ["A-WALL"])
+        mgr = PDFDocumentManager()
+        try:
+            w, h = mgr.get_page_size(p1, 0)
+            layer = LayerModel(
+                id="LC1", file_path=p1, base_name="CancelTest.pdf", layer_name="CancelTest",
+                page_num=0, page_count=1, page_width_pt=w, page_height_pt=h,
+                visible=True, is_reference=True,
+            )
+            raised = False
+            try:
+                export_layered_pdf(
+                    os.path.join(tmp, "out_cancelled.pdf"),
+                    [layer],
+                    [],
+                    mgr,
+                    cancel_check=lambda: True,
+                )
+            except ExportCancelledError:
+                raised = True
+            assert raised, "Expected ExportCancelledError when cancel_check returns True!"
+        finally:
+            mgr.close_all()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
     test_ortho_projection_and_snap_priority()
     test_associative_dim_and_nested_ocg()
+    test_floating_progress_card_and_icon_assets()
     test_gui_smoke()

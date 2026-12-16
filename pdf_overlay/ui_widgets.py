@@ -2,17 +2,24 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
+from typing import Optional
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
     QListView,
     QMenu,
+    QProgressBar,
     QPushButton,
     QStyledItemDelegate,
     QTabBar,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -483,3 +490,304 @@ class ChromeTabBar(QTabBar):
         p.setPen(QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(cx - r_x, cy - r_x), QPointF(cx + r_x, cy + r_x))
         p.drawLine(QPointF(cx + r_x, cy - r_x), QPointF(cx - r_x, cy + r_x))
+
+
+def format_duration(seconds: float) -> str:
+    """Format duration in seconds as MM:SS (or H:MM:SS for >= 1 hour)."""
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class FloatingProgressCard(QFrame):
+    """
+    Sleek CADFlow-style floating progress card anchored at the bottom-center of its parent widget
+    (typically OverlayCanvasView). Displays slim 8px blue progress bar, percentage, step detail,
+    live Elapsed timer, EMA-smoothed Estimated Time Remaining (ETA), and optional Cancel button.
+    """
+
+    cancel_requested = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("FloatingProgressCard")
+        self.setStyleSheet(
+            """
+            QFrame#FloatingProgressCard {
+                background-color: rgba(255, 255, 255, 246);
+                border: 1px solid #cbd5e1;
+                border-radius: 10px;
+            }
+            QProgressBar#FloatingProgressBar {
+                background-color: #e2e8f0;
+                border: 1px solid #cbd5e1;
+                border-radius: 4px;
+                min-height: 8px;
+                max-height: 8px;
+                text-align: center;
+            }
+            QProgressBar#FloatingProgressBar::chunk {
+                background-color: #2563eb;
+                border-radius: 3px;
+            }
+            QPushButton#FloatingCancelBtn {
+                background-color: #ffffff;
+                color: #334155;
+                border: 1px solid #cbd5e1;
+                border-radius: 5px;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 2px 10px;
+            }
+            QPushButton#FloatingCancelBtn:hover {
+                background-color: #fee2e2;
+                border-color: #f87171;
+                color: #b91c1c;
+            }
+            QPushButton#FloatingCancelBtn:disabled {
+                color: #94a3b8;
+                background-color: #f8fafc;
+            }
+            """
+        )
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(15, 23, 42, 46))
+        self.setGraphicsEffect(shadow)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(7)
+
+        # Row 1: Pulsing indicator + Title + Percentage
+        r1 = QHBoxLayout()
+        r1.setSpacing(7)
+
+        self._dot = QLabel()
+        self._dot.setFixedSize(8, 8)
+        self._dot_bright = True
+        self._apply_dot_style()
+        r1.addWidget(self._dot)
+
+        self.lbl_title = QLabel("Loading...")
+        self.lbl_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #0f172a; background: transparent;")
+        r1.addWidget(self.lbl_title, 1)
+
+        self.lbl_pct = QLabel("0%")
+        self.lbl_pct.setStyleSheet(
+            "font-family: Consolas, 'Courier New', monospace; font-size: 12px; font-weight: 700; "
+            "color: #2563eb; background: transparent;"
+        )
+        r1.addWidget(self.lbl_pct)
+        root.addLayout(r1)
+
+        # Row 2: Slim 8px CADFlow-style progress bar
+        self.bar = QProgressBar()
+        self.bar.setObjectName("FloatingProgressBar")
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        root.addWidget(self.bar)
+
+        # Row 3: Step detail + Elapsed / Est. remaining + Cancel
+        r3 = QHBoxLayout()
+        r3.setSpacing(8)
+
+        self.lbl_detail = QLabel("")
+        self.lbl_detail.setStyleSheet("font-size: 11px; color: #475569; background: transparent;")
+        r3.addWidget(self.lbl_detail, 1)
+
+        self.lbl_timing = QLabel("Elapsed 00:00  ·  Est. --:--")
+        self.lbl_timing.setStyleSheet(
+            "font-family: Consolas, 'Courier New', monospace; font-size: 11px; font-weight: 600; "
+            "color: #334155; background: transparent;"
+        )
+        r3.addWidget(self.lbl_timing)
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setObjectName("FloatingCancelBtn")
+        self.btn_cancel.setFixedHeight(22)
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        self.btn_cancel.setVisible(False)
+        r3.addWidget(self.btn_cancel)
+        root.addLayout(r3)
+
+        # State tracking
+        self._base_title: str = ""
+        self._start_ts: float = 0.0
+        self._last_step_ts: float = 0.0
+        self._current: int = 0
+        self._total: int = 1
+        self._ema_sec_per_step: Optional[float] = None
+        self._cancelled: bool = False
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._on_tick)
+
+        parent.installEventFilter(self)
+        self.hide()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def _apply_dot_style(self) -> None:
+        col = "#2563eb" if self._dot_bright else "#93c5fd"
+        self._dot.setStyleSheet(f"background-color: {col}; border-radius: 4px;")
+
+    def _on_cancel_clicked(self) -> None:
+        self._cancelled = True
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("Cancelling...")
+        self.lbl_detail.setText("Cancelling operation...")
+        self.cancel_requested.emit()
+
+    def reposition(self) -> None:
+        p = self.parentWidget()
+        if p is None:
+            return
+        pw, ph = p.width(), p.height()
+        card_w = max(320, min(540, pw - 48))
+        self.setFixedWidth(card_w)
+        self.adjustSize()
+        ch = self.height()
+        x = max(12, (pw - card_w) // 2)
+        y = max(12, ph - ch - 44)  # Clear bottom HUD bar cleanly
+        self.move(x, y)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize and self.isVisible():
+            self.reposition()
+        return super().eventFilter(watched, event)
+
+    def start(
+        self,
+        title: str,
+        total: int,
+        detail: str = "",
+        cancellable: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        self._base_title = title
+        self._start_ts = now
+        self._last_step_ts = now
+        self._current = 0
+        self._total = max(0, int(total))
+        self._ema_sec_per_step = None
+        self._cancelled = False
+
+        self.btn_cancel.setVisible(cancellable)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setText("Cancel")
+
+        if self._total <= 0:
+            self.bar.setRange(0, 0)
+            self.lbl_pct.setText("...")
+            self.lbl_title.setText(title)
+        else:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(0)
+            self.lbl_pct.setText("0%")
+            self.lbl_title.setText(f"{title} (0/{self._total})")
+
+        self.lbl_detail.setText(detail)
+        self._refresh_timing(now)
+        self.reposition()
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def update_progress(
+        self,
+        current: int,
+        total: Optional[int] = None,
+        detail: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> None:
+        now = time.monotonic()
+        if title is not None:
+            self._base_title = title
+        if total is not None:
+            self._total = max(0, int(total))
+
+        new_cur = max(0, int(current))
+        if new_cur > self._current:
+            delta = new_cur - self._current
+            step_dt = max(0.01, now - self._last_step_ts)
+            sec_per_step = step_dt / float(delta)
+            if self._ema_sec_per_step is None:
+                self._ema_sec_per_step = sec_per_step
+            else:
+                self._ema_sec_per_step = 0.45 * sec_per_step + 0.55 * self._ema_sec_per_step
+            self._last_step_ts = now
+            self._current = new_cur
+        elif new_cur < self._current:
+            self._current = new_cur
+
+        if detail is not None:
+            self.lbl_detail.setText(detail)
+
+        if self._total <= 0:
+            self.bar.setRange(0, 0)
+            self.lbl_pct.setText("...")
+            self.lbl_title.setText(self._base_title)
+        else:
+            clamped = min(self._current, self._total)
+            frac = clamped / float(self._total)
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(int(round(frac * 1000)))
+            self.lbl_pct.setText(f"{int(round(frac * 100))}%")
+            shown_step = min(clamped + (0 if clamped >= self._total else 1), self._total)
+            self.lbl_title.setText(f"{self._base_title} ({shown_step}/{self._total})")
+
+        self._refresh_timing(now)
+        if self.isVisible():
+            self.reposition()
+
+    def estimate_remaining_seconds(self, now: Optional[float] = None) -> Optional[float]:
+        """Compute smooth ETA in seconds using EMA step duration minus elapsed time in current step."""
+        if self._total <= 0:
+            return None
+        if self._current >= self._total:
+            return 0.0
+        if self._current <= 0:
+            return None
+        ts = time.monotonic() if now is None else now
+        rate = self._ema_sec_per_step
+        if rate is None:
+            elapsed = max(0.01, ts - self._start_ts)
+            rate = elapsed / float(self._current)
+        remaining_steps = self._total - self._current
+        in_step_elapsed = max(0.0, ts - self._last_step_ts)
+        # Keep ETA gently decreasing while a step runs, without dropping prematurely to 0
+        raw_eta = remaining_steps * rate - min(in_step_elapsed, rate * 0.85)
+        return max(0.5 if remaining_steps > 0 else 0.0, raw_eta)
+
+    def _refresh_timing(self, now: float) -> None:
+        elapsed = max(0.0, now - self._start_ts)
+        eta = self.estimate_remaining_seconds(now)
+        if self._total > 0 and self._current >= self._total:
+            eta_str = "Finishing..."
+        elif eta is None:
+            eta_str = "Est. calculating..."
+        else:
+            eta_str = f"Est. ~{format_duration(eta)}"
+        self.lbl_timing.setText(f"Elapsed {format_duration(elapsed)}  ·  {eta_str}")
+
+    def _on_tick(self) -> None:
+        self._dot_bright = not self._dot_bright
+        self._apply_dot_style()
+        self._refresh_timing(time.monotonic())
+
+    def finish(self) -> float:
+        """Stop timer, hide card, and return total elapsed seconds."""
+        self._timer.stop()
+        elapsed = max(0.0, time.monotonic() - self._start_ts) if self._start_ts > 0 else 0.0
+        self.hide()
+        return elapsed
