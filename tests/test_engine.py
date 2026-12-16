@@ -791,10 +791,120 @@ def test_batch_overlay_engine_and_dialog() -> None:
         dlg.close()
 
 
+def test_batch_smart_match_rules() -> None:
+    from PySide6.QtWidgets import QApplication
+    from pdf_overlay.batch_dialog import BatchOverlayDialog
+    from pdf_overlay.batch_engine import BatchConfig, normalize_match_key, scan_batch_pairs
+
+    # Unit checks for normalize_match_key
+    assert normalize_match_key("DPA-AR-DWG-BA-1100-B1-001_6", "smart_revision") == "DPA-AR-DWG-BA-1100-B1-001"
+    assert normalize_match_key("DPA-AR-DWG-BA-1100-B2-001_5", "smart_revision") == "DPA-AR-DWG-BA-1100-B2-001"
+    assert normalize_match_key("DPA-AR-DWG-BA-1100-B1-001", "smart_revision") == "DPA-AR-DWG-BA-1100-B1-001"
+    assert normalize_match_key("A101_R01", "smart_revision") == "A101"
+    assert normalize_match_key("A101-RevA", "smart_revision") == "A101"
+    assert normalize_match_key("A101 (Rev 2)", "smart_revision") == "A101"
+    assert normalize_match_key("A101_C02 [AFC]", "smart_revision") == "A101"
+    assert normalize_match_key("DPA-AR-001 - LEVEL 1 PLAN", "delimiter", delimiter=" - ") == "DPA-AR-001"
+    assert normalize_match_key("DPA-AR-DWG-BA-1100-B1-001_6", "prefix_chars", prefix_len=25) == "DPA-AR-DWG-BA-1100-B1-001"
+    assert normalize_match_key("DPA-AR-DWG-BA-1100-B1-001_6", "exact") == "DPA-AR-DWG-BA-1100-B1-001_6"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        f1 = os.path.join(tmp, "260427 LLA-TRANSMIT-000925")
+        f2 = os.path.join(tmp, "261120 LLA-TRANSMIT-000934")
+        out_dir = os.path.join(tmp, "Out")
+        os.makedirs(f1, exist_ok=True)
+        os.makedirs(f2, exist_ok=True)
+
+        # Real-world transmittal set: Folder 1 has base names, Folder 2 has _5/_6/_7
+        for name in (
+            "DPA-AR-DWG-BA-1100-B1-001.pdf",
+            "DPA-AR-DWG-BA-1100-B2-001.pdf",
+            "DPA-AR-DWG-PO-1100-01-001.pdf",
+            "DPA-AR-DWG-T0-1100-06-001.pdf",  # unmatched
+            "LLA-TRANSMIT-000925 - 27 APR 26.pdf",  # transmittal cover (must NOT match 000934!)
+            "Sheet_01.pdf",  # collision protection test
+            "Sheet_02.pdf",
+        ):
+            _create_multipage_cad_pdf(os.path.join(f1, name), [(210, 297)])
+
+        for name in (
+            "DPA-AR-DWG-BA-1100-B1-001_6.pdf",
+            "DPA-AR-DWG-BA-1100-B2-001_5.pdf",
+            "DPA-AR-DWG-PO-1100-01-001_7.pdf",
+            "LLA-TRANSMIT-000934 - 20 NOV 26.pdf",
+            "Sheet_01_6.pdf",  # strips _6 -> Sheet_01 (matches Sheet_01 via collision fallback!)
+            "Sheet_02_6.pdf",  # strips _6 -> Sheet_02
+        ):
+            _create_multipage_cad_pdf(os.path.join(f2, name), [(210, 297)])
+
+        # 1) Smart Ignore Revision -> 5 pairs (3 DPA + Sheet_01 + Sheet_02), 3 unmatched (T0-06 + 2 cover sheets)
+        cfg_smart = BatchConfig(
+            mode="two_folders", input_dir_1=f1, input_dir_2=f2, output_dir=out_dir, match_rule="smart_revision"
+        )
+        scan_smart = scan_batch_pairs(cfg_smart)
+        paired_bases = sorted(p.base_name for p in scan_smart.pairs)
+        assert paired_bases == [
+            "DPA-AR-DWG-BA-1100-B1-001",
+            "DPA-AR-DWG-BA-1100-B2-001",
+            "DPA-AR-DWG-PO-1100-01-001",
+            "Sheet_01",
+            "Sheet_02",
+        ], f"Unexpected smart pairs: {paired_bases}"
+        assert len(scan_smart.unmatched) == 3, f"Expected 3 unmatched, got {scan_smart.unmatched}"
+
+        # 2) Exact rule -> 0 pairs since Folder 2 has revision suffixes
+        cfg_exact = BatchConfig(
+            mode="two_folders", input_dir_1=f1, input_dir_2=f2, output_dir=out_dir, match_rule="exact"
+        )
+        assert len(scan_batch_pairs(cfg_exact).pairs) == 0
+
+        # 3) First N Characters (25 chars) -> matches the 3 DPA drawings (not cover sheets!)
+        cfg_pref = BatchConfig(
+            mode="two_folders", input_dir_1=f1, input_dir_2=f2, output_dir=out_dir,
+            match_rule="prefix_chars", match_prefix_len=25,
+        )
+        scan_pref = scan_batch_pairs(cfg_pref)
+        dpa_pref = sorted(p.base_name for p in scan_pref.pairs if p.base_name.startswith("DPA-"))
+        assert len(dpa_pref) == 3
+
+        # 4) Ignore subfolders test: Folder 1 nested in Level1/, Folder 2 flat
+        sf1 = os.path.join(tmp, "SubF1")
+        sf2 = os.path.join(tmp, "SubF2")
+        os.makedirs(os.path.join(sf1, "Level1"), exist_ok=True)
+        os.makedirs(sf2, exist_ok=True)
+        _create_multipage_cad_pdf(os.path.join(sf1, "Level1", "A101.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(sf2, "A101_6.pdf"), [(210, 297)])
+        assert len(scan_batch_pairs(BatchConfig(mode="two_folders", input_dir_1=sf1, input_dir_2=sf2, ignore_subfolders=False)).pairs) == 0
+        assert len(scan_batch_pairs(BatchConfig(mode="two_folders", input_dir_1=sf1, input_dir_2=sf2, ignore_subfolders=True)).pairs) == 1
+
+        # 5) Headless BatchOverlayDialog Mode 2 Match Rule controls smoke test
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dlg = BatchOverlayDialog(initial_config=cfg_smart)
+        assert dlg.match_rule_row_widget.isVisibleTo(dlg)
+        assert not dlg.edit_match_delim.isVisibleTo(dlg)
+        assert not dlg.spn_match_prefix.isVisibleTo(dlg)
+        assert dlg.tbl_matched.rowCount() == 5
+
+        # Switch to delimiter -> shows delimiter input
+        dlg.cmb_match_rule.setCurrentIndex(dlg.cmb_match_rule.findData("delimiter"))
+        app.processEvents()
+        assert dlg.edit_match_delim.isVisibleTo(dlg)
+        assert not dlg.spn_match_prefix.isVisibleTo(dlg)
+
+        # Switch to prefix_chars -> shows prefix spinbox
+        dlg.cmb_match_rule.setCurrentIndex(dlg.cmb_match_rule.findData("prefix_chars"))
+        app.processEvents()
+        assert dlg.spn_match_prefix.isVisibleTo(dlg)
+        assert not dlg.edit_match_delim.isVisibleTo(dlg)
+        dlg.close()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
     test_ortho_projection_and_snap_priority()
     test_associative_dim_and_nested_ocg()
     test_floating_progress_card_and_icon_assets()
     test_batch_overlay_engine_and_dialog()
+    test_batch_smart_match_rules()
     test_gui_smoke()

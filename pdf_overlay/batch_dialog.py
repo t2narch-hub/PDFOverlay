@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -244,7 +245,7 @@ class BatchOverlayDialog(QDialog):
 
         self.btn_mode_single = QPushButton("1 Folder (Suffix _A / _B)")
         self.btn_mode_single.setCheckable(True)
-        self.btn_mode_two = QPushButton("2 Separate Folders (Same Name)")
+        self.btn_mode_two = QPushButton("2 Separate Folders (Smart Match)")
         self.btn_mode_two.setCheckable(True)
         mode_grp = QButtonGroup(self)
         mode_grp.setExclusive(True)
@@ -323,13 +324,69 @@ class BatchOverlayDialog(QDialog):
         lbl_d2.setFixedWidth(96)
         r_dir2.addWidget(lbl_d2)
         self.edit_dir2 = QLineEdit(cfg.input_dir_2)
-        self.edit_dir2.setPlaceholderText("Select second folder with matching PDF filenames...")
+        self.edit_dir2.setPlaceholderText("Select second folder with matching PDF drawings...")
         self.edit_dir2.editingFinished.connect(self._rescan)
         r_dir2.addWidget(self.edit_dir2, 1)
         btn_b2 = QPushButton("Browse...")
         btn_b2.clicked.connect(lambda: self._browse_dir(self.edit_dir2, "Select Input Folder 2"))
         r_dir2.addWidget(btn_b2)
         in_lay.addWidget(self.dir2_row_widget)
+
+        # Mode 2 Match Rule row (Smart Ignore Revision / Delimiter / First N Chars / Exact + Ignore Subfolders)
+        self.match_rule_row_widget = QWidget()
+        self.match_rule_row_widget.setStyleSheet("background: transparent;")
+        r_mr = QHBoxLayout(self.match_rule_row_widget)
+        r_mr.setContentsMargins(0, 0, 0, 0)
+        r_mr.setSpacing(6)
+        lbl_mr = QLabel("Match Rule:")
+        lbl_mr.setFixedWidth(96)
+        r_mr.addWidget(lbl_mr)
+
+        self.cmb_match_rule = FluentComboBox()
+        self.cmb_match_rule.addItem("Smart Ignore Revision (e.g. _6, _R01, -RevA)", "smart_revision")
+        self.cmb_match_rule.addItem("Cut Before Delimiter (e.g. _ or ' - ')", "delimiter")
+        self.cmb_match_rule.addItem("First N Characters (Fixed Drawing No.)", "prefix_chars")
+        self.cmb_match_rule.addItem("Exact Filename (100% Identical)", "exact")
+        idx_mr = self.cmb_match_rule.findData(cfg.match_rule)
+        self.cmb_match_rule.setCurrentIndex(idx_mr if idx_mr >= 0 else 0)
+        self.cmb_match_rule.setMinimumWidth(260)
+        self.cmb_match_rule.setToolTip(
+            "Choose how filenames between Folder 1 & Folder 2 are paired:\n"
+            "• Smart Ignore Revision: strips trailing _5, _6, _R01, -RevA, [2], (Rev2), _C01 automatically.\n"
+            "• Cut Before Delimiter: matches text before separator (e.g. '_' or ' - ').\n"
+            "• First N Characters: matches fixed-length drawing numbers.\n"
+            "• Exact Filename: requires identical filenames."
+        )
+        self.cmb_match_rule.currentIndexChanged.connect(self._on_match_rule_changed)
+        r_mr.addWidget(self.cmb_match_rule)
+
+        self.lbl_match_delim = QLabel("Delimiter:")
+        self.edit_match_delim = QLineEdit(cfg.match_delimiter)
+        self.edit_match_delim.setFixedWidth(64)
+        self.edit_match_delim.setToolTip("Characters where the drawing number ends (e.g. '_' or ' - ')")
+        self.edit_match_delim.textChanged.connect(self._rescan)
+        r_mr.addWidget(self.lbl_match_delim)
+        r_mr.addWidget(self.edit_match_delim)
+
+        self.lbl_match_prefix = QLabel("Chars:")
+        self.spn_match_prefix = QSpinBox()
+        self.spn_match_prefix.setRange(2, 200)
+        self.spn_match_prefix.setValue(int(cfg.match_prefix_len))
+        self.spn_match_prefix.setFixedWidth(62)
+        self.spn_match_prefix.setToolTip("Number of leading characters to match (e.g. 25 for DPA-AR-DWG-BA-1100-B1-001)")
+        self.spn_match_prefix.valueChanged.connect(self._rescan)
+        r_mr.addWidget(self.lbl_match_prefix)
+        r_mr.addWidget(self.spn_match_prefix)
+
+        self.chk_ignore_subfolders = QCheckBox("Ignore subfolders")
+        self.chk_ignore_subfolders.setChecked(cfg.ignore_subfolders)
+        self.chk_ignore_subfolders.setToolTip(
+            "Match files by filename key even if Folder 1 and Folder 2 have different subfolder layouts"
+        )
+        self.chk_ignore_subfolders.toggled.connect(self._rescan)
+        r_mr.addWidget(self.chk_ignore_subfolders)
+        r_mr.addStretch()
+        in_lay.addWidget(self.match_rule_row_widget)
 
         # Output Folder row
         r_out = QHBoxLayout()
@@ -600,8 +657,23 @@ class BatchOverlayDialog(QDialog):
         self.btn_mode_two.setChecked(not is_single)
         self.suffix_row_widget.setVisible(is_single)
         self.dir2_row_widget.setVisible(not is_single)
+        self.match_rule_row_widget.setVisible(not is_single)
         self.lbl_dir1.setText("Input Folder:" if is_single else "Folder 1:")
+        self._sync_match_rule_controls()
         self._update_layer_labels()
+        self._rescan()
+
+    def _sync_match_rule_controls(self) -> None:
+        rule = str(self.cmb_match_rule.currentData() or "smart_revision")
+        is_delim = (rule == "delimiter")
+        is_pref = (rule == "prefix_chars")
+        self.lbl_match_delim.setVisible(is_delim)
+        self.edit_match_delim.setVisible(is_delim)
+        self.lbl_match_prefix.setVisible(is_pref)
+        self.spn_match_prefix.setVisible(is_pref)
+
+    def _on_match_rule_changed(self) -> None:
+        self._sync_match_rule_controls()
         self._rescan()
 
     def _sync_export_controls(self) -> None:
@@ -692,6 +764,10 @@ class BatchOverlayDialog(QDialog):
             input_dir_2=self.edit_dir2.text().strip(),
             suffix_a=self.edit_suf_a.text().strip() or "_A",
             suffix_b=self.edit_suf_b.text().strip() or "_B",
+            match_rule=str(self.cmb_match_rule.currentData() or "smart_revision"),
+            match_delimiter=self.edit_match_delim.text() or "_",
+            match_prefix_len=int(self.spn_match_prefix.value()),
+            ignore_subfolders=self.chk_ignore_subfolders.isChecked(),
             output_dir=self.edit_out.text().strip(),
             recursive=self.chk_recursive.isChecked(),
             overwrite=self.chk_overwrite.isChecked(),
