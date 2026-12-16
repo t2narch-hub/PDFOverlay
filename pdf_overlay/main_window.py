@@ -634,6 +634,8 @@ class MainWindow(QMainWindow):
 
         self.layer_panel.layer_selected.connect(self._on_layer_selected)
         self.layer_panel.layer_changed.connect(self._on_layer_changed)
+        self.layer_panel.layer_dim_visibility_changed.connect(self._on_layer_dim_visibility_changed)
+        self.layer_panel.layer_dims_cleared.connect(self._on_layer_dims_cleared)
         self.layer_panel.layer_removed.connect(self._on_layer_removed)
         self.layer_panel.layer_repick.connect(self._on_layer_repick)
         self.layer_panel.layer_set_ref.connect(self._on_layer_set_ref)
@@ -645,13 +647,16 @@ class MainWindow(QMainWindow):
         self.canvas.layer_transformed.connect(self._on_canvas_layer_transformed)
         self.canvas.layer_live_moved.connect(self._on_canvas_layer_live_moved)
         self.canvas.dimensions_changed.connect(self._on_dimensions_changed)
+        self.canvas.dim_added.connect(self._on_dim_added)
+        self.canvas.dim_edited.connect(self._on_dim_edited)
+        self.canvas.dim_deleted.connect(self._on_dim_deleted)
         self.canvas.dim_selection_changed.connect(self._on_dim_selection_changed)
         self.canvas.text_place_requested.connect(self._on_text_place_requested)
         self.canvas.text_edit_requested.connect(self._on_text_edit_requested)
         self.canvas.calibration_picked.connect(self._on_calibration_picked)
         self.canvas.tool_reset_requested.connect(self._select_pan_action)
 
-        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
 
     # --- Multi-Project Tab Management ---
 
@@ -768,7 +773,8 @@ class MainWindow(QMainWindow):
             if layer.visible and layer.id not in self.canvas._layer_images:
                 self.canvas.rebuild_layer_image(layer)
 
-        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.sync_anchored_dimensions()
+        self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._sync_tab_header(idx)
         self._update_window_title()
@@ -1713,7 +1719,7 @@ class MainWindow(QMainWindow):
 
         if added > 0:
             self.canvas.active_layer_id = self.active_layer_id
-            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
             if was_empty:
                 self.canvas.fit_to_sheet()
             else:
@@ -1796,15 +1802,57 @@ class MainWindow(QMainWindow):
         self.canvas.update()
         self.set_status(f"Flipped '{layer.layer_name}' Vertically ({'ON' if layer.flip_v else 'OFF'}).")
 
+    def _layer_dim_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for d in self.dimensions:
+            owner = d.owner_layer_id()
+            if owner is not None:
+                counts[owner] = counts.get(owner, 0) + 1
+        return counts
+
     def _on_layer_changed(self, layer_id: str, needs_recolor: bool) -> None:
         layer = self._find_layer(layer_id)
         if layer is None:
             return
         if needs_recolor or (layer.visible and layer.id not in self.canvas._layer_images):
             self.canvas.rebuild_layer_image(layer)
-        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.canvas.sync_anchored_dimensions()
+        sel_dim = self.canvas.get_selected_dim()
+        if sel_dim is not None and not self.canvas.is_dim_visible(sel_dim):
+            self.canvas._set_selected_dim(None)
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._mark_modified(True)
+
+    def _on_layer_dim_visibility_changed(self, layer_id: str, visible: bool) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        layer.dim_visible = bool(visible)
+        sel_dim = self.canvas.get_selected_dim()
+        if sel_dim is not None and not self.canvas.is_dim_visible(sel_dim):
+            self.canvas._set_selected_dim(None)
+        self.canvas.update()
+        self._mark_modified(True)
+        state = "shown" if layer.dim_visible else "hidden"
+        self.set_status(f"Child Dimensions layer for '{layer.layer_name}' {state}.")
+
+    def _on_layer_dims_cleared(self, layer_id: str) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None:
+            return
+        removed = [d for d in self.dimensions if d.owner_layer_id() == layer_id]
+        if not removed:
+            return
+        self._push_undo(("dim_batch_delete", [d.to_dict() for d in removed]))
+        removed_ids = {d.id for d in removed}
+        self.dimensions[:] = [d for d in self.dimensions if d.id not in removed_ids]
+        if self.canvas.selected_dim_id in removed_ids:
+            self.canvas._set_selected_dim(None)
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+        self.canvas.update()
+        self._mark_modified(True)
+        self.set_status(f"Deleted {len(removed)} dimension(s) from '{layer.layer_name}'.")
 
     def _on_layer_removed(self, layer_id: str) -> None:
         layer = self._find_layer(layer_id)
@@ -1813,6 +1861,8 @@ class MainWindow(QMainWindow):
         was_ref = layer.is_reference
         self.layers[:] = [l for l in self.layers if l.id != layer_id]
         self.canvas.remove_layer_image(layer_id)
+        for dim in self.dimensions:
+            dim.detach_layer(layer_id)
 
         if was_ref and self.layers:
             self.layers[0].is_reference = True
@@ -1820,7 +1870,7 @@ class MainWindow(QMainWindow):
             self.active_layer_id = self.layers[-1].id if self.layers else None
             self.canvas.active_layer_id = self.active_layer_id
 
-        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._cleanup_unused_docs()
         self._mark_modified(bool(self.layers or self.dimensions or self.text_notes or self.current_project_path))
@@ -1846,14 +1896,16 @@ class MainWindow(QMainWindow):
             stem = os.path.splitext(layer.base_name)[0]
             layer.layer_name = f"{stem} [P.{p_idx + 1}]"
             self.canvas.rebuild_layer_image(layer)
-            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            self.canvas.sync_anchored_dimensions()
+            self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
             self.canvas.update()
             self._mark_modified(True)
 
     def _on_layer_set_ref(self, layer_id: str) -> None:
         for l in self.layers:
             l.is_reference = (l.id == layer_id)
-        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.canvas.sync_anchored_dimensions()
+        self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.fit_to_sheet()
         self._mark_modified(True)
         ref = self.canvas.get_ref_layer()
@@ -1918,7 +1970,8 @@ class MainWindow(QMainWindow):
                 continue
             self._fit_single_layer_to_ref(layer, ref)
             moved += 1
-        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.canvas.sync_anchored_dimensions()
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.fit_to_sheet()
         if moved > 0:
             self._mark_modified(True)
@@ -1933,7 +1986,7 @@ class MainWindow(QMainWindow):
         if idx < 0 or not (0 <= new_idx < len(self.layers)):
             return
         self.layers[idx], self.layers[new_idx] = self.layers[new_idx], self.layers[idx]
-        self.layer_panel.rebuild(self.layers, self.active_layer_id)
+        self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._mark_modified(True)
 
@@ -1999,13 +2052,24 @@ class MainWindow(QMainWindow):
             return
         new_snap = layer.transform_snapshot()
         self._push_undo(("transform", layer_id, old_snap, new_snap))
-        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.canvas.sync_anchored_dimensions()
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
         self._mark_modified(True)
 
     def _on_canvas_layer_live_moved(self, layer_id: str) -> None:
-        self.layer_panel.sync_values(self.layers, self.active_layer_id)
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+
+    def _on_dim_added(self, dim_dict: dict) -> None:
+        self._push_undo(("dim_add", dim_dict))
+
+    def _on_dim_edited(self, dim_id: str, before_dict: dict, after_dict: dict) -> None:
+        self._push_undo(("dim_edit", dim_id, before_dict, after_dict))
+
+    def _on_dim_deleted(self, dim_dict: dict) -> None:
+        self._push_undo(("dim_delete", dim_dict))
 
     def _on_dimensions_changed(self) -> None:
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._mark_modified(True)
 
@@ -2040,38 +2104,135 @@ class MainWindow(QMainWindow):
         elif self.canvas.selected_note_id:
             self.canvas.delete_selected_note()
 
+    def _replace_dim_from_dict(self, dim_id: str, state_dict: dict) -> None:
+        restored = DimensionItem.from_dict(state_dict)
+        for i, d in enumerate(self.dimensions):
+            if d.id == dim_id:
+                self.dimensions[i] = restored
+                return
+        self.dimensions.append(restored)
+
     def undo(self) -> None:
         if not self._undo_stack:
             return
         item = self._undo_stack.pop()
-        if item[0] == "transform":
-            _, layer_id, old_snap, new_snap = item
+        kind = item[0]
+        if kind == "transform":
+            _, layer_id, old_snap, _new_snap = item
             layer = self._find_layer(layer_id)
             if layer is not None:
                 layer.restore_transform(old_snap)
+                self.canvas.sync_anchored_dimensions()
                 self._redo_stack.append(item)
-                self.layer_panel.sync_values(self.layers, self.active_layer_id)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
                 self._sync_flip_buttons()
                 self.canvas.update()
                 self._mark_modified(True)
                 self.set_status(f"Undid transform on '{layer.layer_name}'.")
+        elif kind == "dim_add":
+            _, dim_dict = item
+            dim_id = dim_dict["id"]
+            self.dimensions[:] = [d for d in self.dimensions if d.id != dim_id]
+            if self.canvas.selected_dim_id == dim_id:
+                self.canvas._set_selected_dim(None)
+            self._redo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Undid add dimension.")
+        elif kind == "dim_edit":
+            _, dim_id, before_dict, _after_dict = item
+            self._replace_dim_from_dict(dim_id, before_dict)
+            self.canvas.sync_anchored_dimensions()
+            self._redo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Undid dimension edit.")
+        elif kind == "dim_delete":
+            _, dim_dict = item
+            restored = DimensionItem.from_dict(dim_dict)
+            if not any(d.id == restored.id for d in self.dimensions):
+                self.dimensions.append(restored)
+            self.canvas.sync_anchored_dimensions()
+            self._redo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Undid delete dimension.")
+        elif kind == "dim_batch_delete":
+            _, dim_dicts = item
+            existing_ids = {d.id for d in self.dimensions}
+            for dd in dim_dicts:
+                if dd["id"] not in existing_ids:
+                    self.dimensions.append(DimensionItem.from_dict(dd))
+            self.canvas.sync_anchored_dimensions()
+            self._redo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status(f"Restored {len(dim_dicts)} deleted dimension(s).")
         self._update_undo_actions()
 
     def redo(self) -> None:
         if not self._redo_stack:
             return
         item = self._redo_stack.pop()
-        if item[0] == "transform":
-            _, layer_id, old_snap, new_snap = item
+        kind = item[0]
+        if kind == "transform":
+            _, layer_id, _old_snap, new_snap = item
             layer = self._find_layer(layer_id)
             if layer is not None:
                 layer.restore_transform(new_snap)
+                self.canvas.sync_anchored_dimensions()
                 self._undo_stack.append(item)
-                self.layer_panel.sync_values(self.layers, self.active_layer_id)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
                 self._sync_flip_buttons()
                 self.canvas.update()
                 self._mark_modified(True)
                 self.set_status(f"Redid transform on '{layer.layer_name}'.")
+        elif kind == "dim_add":
+            _, dim_dict = item
+            restored = DimensionItem.from_dict(dim_dict)
+            if not any(d.id == restored.id for d in self.dimensions):
+                self.dimensions.append(restored)
+            self.canvas.sync_anchored_dimensions()
+            self._undo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Redid add dimension.")
+        elif kind == "dim_edit":
+            _, dim_id, _before_dict, after_dict = item
+            self._replace_dim_from_dict(dim_id, after_dict)
+            self.canvas.sync_anchored_dimensions()
+            self._undo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Redid dimension edit.")
+        elif kind == "dim_delete":
+            _, dim_dict = item
+            dim_id = dim_dict["id"]
+            self.dimensions[:] = [d for d in self.dimensions if d.id != dim_id]
+            if self.canvas.selected_dim_id == dim_id:
+                self.canvas._set_selected_dim(None)
+            self._undo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status("Redid delete dimension.")
+        elif kind == "dim_batch_delete":
+            _, dim_dicts = item
+            drop_ids = {dd["id"] for dd in dim_dicts}
+            self.dimensions[:] = [d for d in self.dimensions if d.id not in drop_ids]
+            if self.canvas.selected_dim_id in drop_ids:
+                self.canvas._set_selected_dim(None)
+            self._undo_stack.append(item)
+            self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+            self.canvas.update()
+            self._mark_modified(True)
+            self.set_status(f"Redid delete of {len(dim_dicts)} dimension(s).")
         self._update_undo_actions()
 
     def reset_active_layer_transform(self) -> None:
@@ -2198,10 +2359,13 @@ class MainWindow(QMainWindow):
     def clear_annotations(self) -> None:
         if not self.dimensions and not self.text_notes:
             return
+        if self.dimensions:
+            self._push_undo(("dim_batch_delete", [d.to_dict() for d in self.dimensions]))
         self.dimensions.clear()
         self.text_notes.clear()
         self.canvas.selected_dim_id = None
         self.canvas.selected_note_id = None
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
         self.canvas.update()
         self._mark_modified(True)
         self.set_status("Cleared all measurements and text notes.")
@@ -2393,7 +2557,8 @@ class MainWindow(QMainWindow):
             if self.layers:
                 self.canvas.update_thin_lines_fast()
 
-            self.layer_panel.rebuild(self.layers, self.active_layer_id)
+            self.canvas.sync_anchored_dimensions()
+            self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
             self._sync_flip_buttons()
             self._update_undo_actions()
             self.canvas.fit_to_sheet()
@@ -2492,6 +2657,7 @@ class MainWindow(QMainWindow):
         if not out_path.lower().endswith(".pdf"):
             out_path += ".pdf"
 
+        self.canvas.sync_anchored_dimensions()
         layers_copy = [LayerModel.from_dict(l.to_dict()) for l in self.layers]
         dims_copy = [DimensionItem.from_dict(d.to_dict()) for d in self.dimensions]
         notes_copy = [TextNoteItem.from_dict(n.to_dict()) for n in self.text_notes]

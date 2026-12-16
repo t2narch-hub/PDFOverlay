@@ -97,6 +97,8 @@ class PageVectorIndex:
 
         # Always include the 4 exact visual sheet border edges (gives END/INT/MID/AXIS snap at all 4 corners!)
         rect = page.rect
+        x0_off = float(rect.x0)
+        y0_off = float(rect.y0)
         w = float(rect.width)
         h = float(rect.height)
         if w > 1.0 and h > 1.0:
@@ -121,27 +123,45 @@ class PageVectorIndex:
                 if op == "l":
                     p1, p2 = item[1], item[2]
                     if math.hypot(p2.x - p1.x, p2.y - p1.y) > 0.25:
-                        segments.append((float(p1.x), float(p1.y), float(p2.x), float(p2.y)))
+                        segments.append((
+                            float(p1.x) - x0_off,
+                            float(p1.y) - y0_off,
+                            float(p2.x) - x0_off,
+                            float(p2.y) - y0_off,
+                        ))
                 elif op == "re":
                     r = item[1]
                     if r.width > 0.25 and r.height > 0.25:
-                        x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
-                        segments.append((x0, y0, x1, y0))
-                        segments.append((x1, y0, x1, y1))
-                        segments.append((x1, y1, x0, y1))
-                        segments.append((x0, y1, x0, y0))
+                        rx0 = float(r.x0) - x0_off
+                        ry0 = float(r.y0) - y0_off
+                        rx1 = float(r.x1) - x0_off
+                        ry1 = float(r.y1) - y0_off
+                        segments.append((rx0, ry0, rx1, ry0))
+                        segments.append((rx1, ry0, rx1, ry1))
+                        segments.append((rx1, ry1, rx0, ry1))
+                        segments.append((rx0, ry1, rx0, ry0))
                 elif op == "qu":
                     q = item[1]
                     pts = [q.ul, q.ur, q.lr, q.ll]
                     for i in range(4):
                         p1, p2 = pts[i], pts[(i + 1) % 4]
                         if math.hypot(p2.x - p1.x, p2.y - p1.y) > 0.25:
-                            segments.append((float(p1.x), float(p1.y), float(p2.x), float(p2.y)))
+                            segments.append((
+                                float(p1.x) - x0_off,
+                                float(p1.y) - y0_off,
+                                float(p2.x) - x0_off,
+                                float(p2.y) - y0_off,
+                            ))
                 elif op == "c":
                     # Add chord for curve endpoints so corners/arcs remain snappable
                     p1, p4 = item[1], item[4]
                     if math.hypot(p4.x - p1.x, p4.y - p1.y) > 0.5:
-                        segments.append((float(p1.x), float(p1.y), float(p4.x), float(p4.y)))
+                        segments.append((
+                            float(p1.x) - x0_off,
+                            float(p1.y) - y0_off,
+                            float(p4.x) - x0_off,
+                            float(p4.y) - y0_off,
+                        ))
             if len(segments) >= cls.MAX_SEGMENTS:
                 break
 
@@ -219,9 +239,9 @@ class PageVectorIndex:
         best_mid = None
         best_nea = None
 
-        # 1. Intersections among top 28 closest segments (fast O(k^2) with small k)
+        # 1. Intersections among top 40 closest segments (fast O(k^2) with small k)
         if enable_int and len(near_segs) >= 2:
-            top = near_segs[:28]
+            top = near_segs[:40]
             for i in range(len(top)):
                 s1 = top[i][3]
                 for j in range(i + 1, len(top)):
@@ -233,8 +253,8 @@ class PageVectorIndex:
                             if best_int is None or d < best_int[3]:
                                 best_int = (pt[0], pt[1], "INT", d, s1)
 
-        # 2. Endpoints & Midpoints
-        for d_line, cx, cy, seg in near_segs[:40]:
+        # 2. Endpoints, Midpoints & Nearest on segment
+        for d_line, cx, cy, seg in near_segs[:60]:
             x1, y1, x2, y2 = seg
             if enable_end:
                 d1 = math.hypot(x1 - lx, y1 - ly)
@@ -251,16 +271,24 @@ class PageVectorIndex:
             if enable_axis and best_nea is None:
                 best_nea = (cx, cy, "NEA", d_line, seg)
 
-        # Priority: INT > END > MID > NEA (if within reasonable tolerance)
-        if best_int is not None:
-            return best_int
-        if best_end is not None:
-            return best_end
-        if best_mid is not None:
-            return best_mid
-        if best_nea is not None:
-            return best_nea
-        return None
+        # Distance-weighted priority so a close END/MID under the cursor is not hijacked
+        # by a distant INT near the edge of the snap aperture, while INT still wins on ties.
+        bonuses = {
+            "INT": radius_local * 0.28,
+            "END": radius_local * 0.22,
+            "MID": radius_local * 0.10,
+            "NEA": 0.0,
+        }
+        best_cand = None
+        best_score = float("inf")
+        for cand in (best_int, best_end, best_mid, best_nea):
+            if cand is None:
+                continue
+            score = cand[3] - bonuses.get(cand[2], 0.0)
+            if score < best_score:
+                best_score = score
+                best_cand = cand
+        return best_cand
 
 
 def classify_segment_orientation(
@@ -290,11 +318,19 @@ def find_snap_across_layers(
     enable_mid: bool = True,
     enable_axis: bool = True,
     axis_only: bool = False,
+    preferred_layer_id: Optional[str] = None,
 ) -> Optional[SnapResult]:
-    """Find the highest-priority / closest vector snap across the given layers."""
-    priority = {"INT": 0, "END": 1, "MID": 2, "AXIS": 3, "NEA": 4}
+    """Find the closest / highest-priority vector snap across the given layers."""
+    bonuses = {
+        "INT": radius_sheet_pt * 0.28,
+        "END": radius_sheet_pt * 0.22,
+        "MID": radius_sheet_pt * 0.10,
+        "AXIS": radius_sheet_pt * 0.06,
+        "NEA": 0.0,
+    }
+    pref_bonus = radius_sheet_pt * 0.08
     best: Optional[SnapResult] = None
-    best_rank = (99, float("inf"))
+    best_score = float("inf")
 
     for layer in layers:
         if not layer.visible:
@@ -328,9 +364,11 @@ def find_snap_across_layers(
             axis_seg_sheet = (p1s, p2s)
             orient = classify_segment_orientation(p1s, p2s)
 
-        rank = (priority.get(kind, 10), d_sheet)
-        if rank < best_rank:
-            best_rank = rank
+        score = d_sheet - bonuses.get(kind, 0.0)
+        if preferred_layer_id is not None and layer.id == preferred_layer_id:
+            score -= pref_bonus
+        if score < best_score:
+            best_score = score
             best = SnapResult(
                 sheet_x=sx,
                 sheet_y=sy,

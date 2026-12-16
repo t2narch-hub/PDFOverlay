@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent
@@ -49,10 +49,12 @@ def _format_scale(denom: float) -> str:
 
 
 class LayerCardWidget(QFrame):
-    """Single PDF Layer card with color, OCG name, scale 1:N, Fit Sheet, rotation, dX/dY mm, opacity."""
+    """Single PDF Layer card with color, OCG name, scale 1:N, Fit Sheet, rotation, dX/dY mm, opacity, and child Dim sub-layer."""
 
     selected = Signal(str)
     changed = Signal(str, bool)  # (layer_id, needs_recolor)
+    dim_visibility_changed = Signal(str, bool)  # (layer_id, dim_visible)
+    clear_layer_dims_requested = Signal(str)  # (layer_id)
     remove_requested = Signal(str)
     repick_requested = Signal(str)
     set_ref_requested = Signal(str)
@@ -66,11 +68,13 @@ class LayerCardWidget(QFrame):
         is_active: bool,
         index: int,
         total: int,
+        dim_count: int = 0,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.layer = layer
         self.ref_scale = ref_scale
+        self._dim_count = int(dim_count)
         self._updating = False
 
         self.setFrameShape(QFrame.Shape.StyledPanel)
@@ -317,7 +321,80 @@ class LayerCardWidget(QFrame):
 
         r3.addStretch()
         root.addLayout(r3)
+
+        # --- Row 4 (Child Sub-Layer): Dimensions attached to this PDF layer (shown only when dim_count > 0) ---
+        self.dim_sub_wrap = QWidget()
+        self.dim_sub_wrap.setStyleSheet("background: transparent;")
+        sub_outer = QHBoxLayout(self.dim_sub_wrap)
+        sub_outer.setContentsMargins(14, 2, 0, 0)
+        sub_outer.setSpacing(0)
+
+        self.dim_sub_frame = QFrame()
+        self.dim_sub_frame.setObjectName("DimSubLayer")
+        self.dim_sub_frame.setStyleSheet(
+            "#DimSubLayer { background: #f8fafc; border: 1px solid #e2e8f0; "
+            "border-left: 3px solid #ef4444; border-radius: 5px; }"
+        )
+        sub_row = QHBoxLayout(self.dim_sub_frame)
+        sub_row.setContentsMargins(6, 3, 5, 3)
+        sub_row.setSpacing(5)
+
+        lbl_tree = QLabel("↳")
+        lbl_tree.setStyleSheet("font-size: 12px; font-weight: 700; color: #64748b; background: transparent;")
+        sub_row.addWidget(lbl_tree)
+
+        self.chk_dim_vis = QCheckBox()
+        self.chk_dim_vis.setChecked(layer.dim_visible)
+        self.chk_dim_vis.setToolTip(
+            "Show / Hide child Dimensions layer for this PDF (also hides automatically when parent PDF layer is hidden)"
+        )
+        self.chk_dim_vis.toggled.connect(self._on_dim_vis_changed)
+        sub_row.addWidget(self.chk_dim_vis)
+
+        self.lbl_dim_sub = QLabel()
+        self.lbl_dim_sub.setStyleSheet("font-size: 11px; font-weight: 600; color: #334155; background: transparent;")
+        sub_row.addWidget(self.lbl_dim_sub, 1)
+
+        btn_clear_dims = CenteredVectorButton(
+            kind="close",
+            size=18,
+            radius=4,
+            bg="#e2e8f0",
+            border="#cbd5e1",
+            fg="#334155",
+            hover_bg="#fee2e2",
+            hover_border="#f87171",
+            hover_fg="#dc2626",
+            pressed_bg="#fecaca",
+            pressed_border="#ef4444",
+            pressed_fg="#b91c1c",
+            stroke=1.45,
+        )
+        btn_clear_dims.setToolTip("Delete all dimensions attached to this PDF layer")
+        btn_clear_dims.clicked.connect(lambda: self.clear_layer_dims_requested.emit(self.layer.id))
+        sub_row.addWidget(btn_clear_dims)
+
+        sub_outer.addWidget(self.dim_sub_frame, 1)
+        root.addWidget(self.dim_sub_wrap)
+
+        self._update_dim_sub_layer()
         self._apply_lock_state()
+
+    def _update_dim_sub_layer(self) -> None:
+        has_dims = self._dim_count > 0
+        self.dim_sub_wrap.setVisible(has_dims)
+        if not has_dims:
+            return
+        self.chk_dim_vis.setChecked(self.layer.dim_visible)
+        self.chk_dim_vis.setEnabled(self.layer.visible)
+        suffix = "" if self.layer.visible else " (Parent Hidden)"
+        self.lbl_dim_sub.setText(f"Dim ({self._dim_count}){suffix}")
+        self.lbl_dim_sub.setToolTip(
+            f"Child Dimensions layer inside '{self.layer.layer_name}' ({self._dim_count} measurement(s)).\n"
+            "Follows layer move/rotate/scale/flip and exports as a nested PDF sub-layer."
+        )
+        text_col = "#334155" if (self.layer.visible and self.layer.dim_visible) else "#94a3b8"
+        self.lbl_dim_sub.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {text_col}; background: transparent;")
 
     def _apply_lock_state(self) -> None:
         unlocked = not self.layer.locked
@@ -365,10 +442,17 @@ class LayerCardWidget(QFrame):
         self.selected.emit(self.layer.id)
         super().mousePressEvent(event)
 
-    def sync_from_model(self, ref_scale: float, is_active: bool) -> None:
+    def sync_from_model(
+        self,
+        ref_scale: float,
+        is_active: bool,
+        dim_count: Optional[int] = None,
+    ) -> None:
         self._updating = True
         try:
             self.ref_scale = ref_scale
+            if dim_count is not None:
+                self._dim_count = int(dim_count)
             self._apply_card_style(is_active, self.layer.is_reference)
             self.chk_vis.setChecked(self.layer.visible)
             self.btn_lock.setChecked(self.layer.locked)
@@ -386,6 +470,7 @@ class LayerCardWidget(QFrame):
             if self.spn_op.value() != self.layer.opacity:
                 self.spn_op.setValue(self.layer.opacity)
             self._update_eff_label()
+            self._update_dim_sub_layer()
         finally:
             self._updating = False
 
@@ -405,7 +490,15 @@ class LayerCardWidget(QFrame):
         if self._updating:
             return
         self.layer.visible = checked
+        self._update_dim_sub_layer()
         self.changed.emit(self.layer.id, False)
+
+    def _on_dim_vis_changed(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self.layer.dim_visible = checked
+        self._update_dim_sub_layer()
+        self.dim_visibility_changed.emit(self.layer.id, checked)
 
     def _on_lock_toggled(self, checked: bool) -> None:
         if self._updating:
@@ -464,10 +557,12 @@ class LayerCardWidget(QFrame):
 
 
 class LayerPanel(QWidget):
-    """Left sidebar holding all PDF layer cards and one-click Fit Checked to Ref action."""
+    """Left sidebar holding all PDF layer cards (with child Dim sub-layers) and one-click Fit Checked to Ref action."""
 
     layer_selected = Signal(str)
     layer_changed = Signal(str, bool)
+    layer_dim_visibility_changed = Signal(str, bool)
+    layer_dims_cleared = Signal(str)
     layer_removed = Signal(str)
     layer_repick = Signal(str)
     layer_set_ref = Signal(str)
@@ -507,7 +602,7 @@ class LayerPanel(QWidget):
         tip = QLabel(
             "• Click a card to set the <b>Active Moving Layer</b> for Align / Move.\n"
             "• OSNAP snaps to both vector lines AND all <b>4 sheet corners</b>.\n"
-            "• Use <b>Fit Checked to Ref</b> to align 2+ layers by paper size in 1 click."
+            "• Dimensions snapped to a PDF layer appear as a child <b>↳ Dim</b> sub-layer and follow that layer."
         )
         tip.setWordWrap(True)
         tip.setStyleSheet("font-size: 11px; color: #4b5563; background: #ffffff; border: 1px solid #e2e8f0; padding: 6px; border-radius: 6px;")
@@ -528,7 +623,12 @@ class LayerPanel(QWidget):
         self.scroll.setWidget(self.container)
         layout.addWidget(self.scroll, 1)
 
-    def rebuild(self, layers: List[LayerModel], active_layer_id: Optional[str]) -> None:
+    def rebuild(
+        self,
+        layers: List[LayerModel],
+        active_layer_id: Optional[str],
+        dim_counts: Optional[Dict[str, int]] = None,
+    ) -> None:
         while self.cards_layout.count() > 0:
             item = self.cards_layout.takeAt(0)
             w = item.widget()
@@ -540,6 +640,7 @@ class LayerPanel(QWidget):
 
         ref_layer = next((l for l in layers if l.is_reference), layers[0] if layers else None)
         ref_scale = ref_layer.drawing_scale if ref_layer else 100.0
+        counts = dim_counts or {}
 
         self.btn_fit_checked.setEnabled(len(layers) >= 2)
 
@@ -556,9 +657,12 @@ class LayerPanel(QWidget):
                     is_active=(layer.id == active_layer_id),
                     index=idx,
                     total=len(layers),
+                    dim_count=counts.get(layer.id, 0),
                 )
                 card.selected.connect(self.layer_selected)
                 card.changed.connect(self.layer_changed)
+                card.dim_visibility_changed.connect(self.layer_dim_visibility_changed)
+                card.clear_layer_dims_requested.connect(self.layer_dims_cleared)
                 card.remove_requested.connect(self.layer_removed)
                 card.repick_requested.connect(self.layer_repick)
                 card.set_ref_requested.connect(self.layer_set_ref)
@@ -569,10 +673,16 @@ class LayerPanel(QWidget):
 
         self.cards_layout.addStretch()
 
-    def sync_values(self, layers: List[LayerModel], active_layer_id: Optional[str]) -> None:
+    def sync_values(
+        self,
+        layers: List[LayerModel],
+        active_layer_id: Optional[str],
+        dim_counts: Optional[Dict[str, int]] = None,
+    ) -> None:
         ref_layer = next((l for l in layers if l.is_reference), layers[0] if layers else None)
         ref_scale = ref_layer.drawing_scale if ref_layer else 100.0
         for layer in layers:
             card = self._cards.get(layer.id)
             if card is not None:
-                card.sync_from_model(ref_scale, layer.id == active_layer_id)
+                dc = dim_counts.get(layer.id, 0) if dim_counts is not None else None
+                card.sync_from_model(ref_scale, layer.id == active_layer_id, dim_count=dc)

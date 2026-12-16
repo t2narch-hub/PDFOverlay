@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 PT_PER_MM: float = 72.0 / 25.4
 MM_PER_PT: float = 25.4 / 72.0
@@ -47,6 +47,7 @@ class LayerModel:
     page_width_pt: float
     page_height_pt: float
     visible: bool = True
+    dim_visible: bool = True
     locked: bool = False
     is_reference: bool = False
     color: str = "#e52521"
@@ -136,6 +137,7 @@ class LayerModel:
             "page_width_pt": self.page_width_pt,
             "page_height_pt": self.page_height_pt,
             "visible": self.visible,
+            "dim_visible": self.dim_visible,
             "locked": self.locked,
             "is_reference": self.is_reference,
             "color": self.color,
@@ -162,6 +164,7 @@ class LayerModel:
             page_width_pt=float(data["page_width_pt"]),
             page_height_pt=float(data["page_height_pt"]),
             visible=bool(data.get("visible", True)),
+            dim_visible=bool(data.get("dim_visible", True)),
             locked=bool(data.get("locked", False)),
             is_reference=bool(data.get("is_reference", False)),
             color=str(data.get("color", "#e52521")),
@@ -191,6 +194,81 @@ class DimensionItem:
     precision: int = 0
     scale_denom: float | None = None  # None = follow Reference sheet scale; otherwise explicit 1:N
     label_override: str = ""
+    # Per-vertex associative anchor: None (fixed on sheet) or {"layer_id": str, "lx": float, "ly": float}
+    point_anchors: List[Optional[Dict[str, Any]]] = field(default_factory=list)
+
+    def _ensure_anchors_aligned(self) -> None:
+        if len(self.point_anchors) < len(self.points):
+            self.point_anchors.extend([None] * (len(self.points) - len(self.point_anchors)))
+        elif len(self.point_anchors) > len(self.points):
+            self.point_anchors = self.point_anchors[: len(self.points)]
+
+    def anchored_layer_ids(self) -> List[str]:
+        seen: List[str] = []
+        for anc in self.point_anchors:
+            if isinstance(anc, dict) and anc.get("layer_id"):
+                lid = str(anc["layer_id"])
+                if lid not in seen:
+                    seen.append(lid)
+        return seen
+
+    def owner_layer_id(self) -> Optional[str]:
+        """Return the owning PDF layer ID if all anchored vertices belong to a single layer."""
+        ids = self.anchored_layer_ids()
+        if len(ids) == 1:
+            return ids[0]
+        return None
+
+    def is_visible_for_layers(self, layers_by_id: Dict[str, LayerModel]) -> bool:
+        """
+        Hide this dimension if any anchored layer is hidden, or if its owning
+        layer's child Dim sub-layer (`dim_visible`) is toggled off.
+        Unanchored sheet-level dims stay visible.
+        """
+        ids = self.anchored_layer_ids()
+        if not ids:
+            return True
+        for lid in ids:
+            layer = layers_by_id.get(lid)
+            if layer is not None and not layer.visible:
+                return False
+        owner = self.owner_layer_id()
+        if owner is not None:
+            layer = layers_by_id.get(owner)
+            if layer is not None and not layer.dim_visible:
+                return False
+        return True
+
+    def sync_from_layers(self, layers_by_id: Dict[str, LayerModel], ref_drawing_scale: float) -> bool:
+        """Recompute sheet coordinates for all layer-anchored vertices. Returns True if any point moved."""
+        if not self.point_anchors:
+            return False
+        self._ensure_anchors_aligned()
+        changed = False
+        new_pts = list(self.points)
+        for idx, anc in enumerate(self.point_anchors):
+            if not isinstance(anc, dict) or not anc.get("layer_id"):
+                continue
+            layer = layers_by_id.get(str(anc["layer_id"]))
+            if layer is None:
+                continue
+            sx, sy = layer.local_to_sheet(float(anc["lx"]), float(anc["ly"]), ref_drawing_scale)
+            old_x, old_y = new_pts[idx]
+            if abs(sx - old_x) > 1e-6 or abs(sy - old_y) > 1e-6:
+                new_pts[idx] = (sx, sy)
+                changed = True
+        if changed:
+            self.points = new_pts
+        return changed
+
+    def detach_layer(self, layer_id: str) -> None:
+        """Detach any vertex anchors referencing a deleted layer, keeping their current sheet positions."""
+        if not self.point_anchors:
+            return
+        self.point_anchors = [
+            None if (isinstance(anc, dict) and anc.get("layer_id") == layer_id) else anc
+            for anc in self.point_anchors
+        ]
 
     def effective_scale(self, ref_drawing_scale: float) -> float:
         if self.scale_denom is not None and self.scale_denom > 0:
@@ -258,6 +336,16 @@ class DimensionItem:
         return f"{real_mm:.{self.precision}f} mm"
 
     def to_dict(self) -> Dict[str, Any]:
+        serialized_anchors: List[Optional[Dict[str, Any]]] = []
+        for anc in self.point_anchors:
+            if isinstance(anc, dict) and anc.get("layer_id"):
+                serialized_anchors.append({
+                    "layer_id": str(anc["layer_id"]),
+                    "lx": float(anc["lx"]),
+                    "ly": float(anc["ly"]),
+                })
+            else:
+                serialized_anchors.append(None)
         return {
             "id": self.id,
             "kind": self.kind,
@@ -271,11 +359,24 @@ class DimensionItem:
             "precision": self.precision,
             "scale_denom": self.scale_denom,
             "label_override": self.label_override,
+            "point_anchors": serialized_anchors,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DimensionItem":
         raw_sc = data.get("scale_denom", None)
+        raw_anchors = data.get("point_anchors", [])
+        parsed_anchors: List[Optional[Dict[str, Any]]] = []
+        if isinstance(raw_anchors, list):
+            for anc in raw_anchors:
+                if isinstance(anc, dict) and anc.get("layer_id") is not None:
+                    parsed_anchors.append({
+                        "layer_id": str(anc["layer_id"]),
+                        "lx": float(anc["lx"]),
+                        "ly": float(anc["ly"]),
+                    })
+                else:
+                    parsed_anchors.append(None)
         return cls(
             id=str(data["id"]),
             kind=str(data["kind"]),
@@ -289,6 +390,7 @@ class DimensionItem:
             precision=int(data.get("precision", 0)),
             scale_denom=(float(raw_sc) if raw_sc is not None else None),
             label_override=str(data.get("label_override", "")),
+            point_anchors=parsed_anchors,
         )
 
 

@@ -312,6 +312,55 @@ def test_gui_smoke() -> None:
         assert len(win.layers) == 2
         assert "Untitled 1 *" in win.windowTitle()
 
+        # Verify child Dim sub-layer UI appears when a dim is anchored to Layer 0, and whole-dim drag is locked
+        l0 = win.layers[0]
+        card0 = win.layer_panel._cards[l0.id]
+        assert not card0.dim_sub_wrap.isVisibleTo(card0)
+
+        p_a = l0.local_to_sheet(60 * PT_PER_MM, 50 * PT_PER_MM, win.canvas.get_ref_scale())
+        p_b = l0.local_to_sheet(180 * PT_PER_MM, 50 * PT_PER_MM, win.canvas.get_ref_scale())
+        dim0 = DimensionItem(
+            id="D_GUI_1",
+            kind="distance",
+            points=[p_a, p_b],
+            offset_pt=-18.0,
+            point_anchors=[
+                {"layer_id": l0.id, "lx": 60 * PT_PER_MM, "ly": 50 * PT_PER_MM},
+                {"layer_id": l0.id, "lx": 180 * PT_PER_MM, "ly": 50 * PT_PER_MM},
+            ],
+        )
+        win.dimensions.append(dim0)
+        win._on_dim_added(dim0.to_dict())
+        win._on_dimensions_changed()
+        assert card0.dim_sub_wrap.isVisibleTo(card0)
+        assert "Dim (1)" in card0.lbl_dim_sub.text()
+
+        # Hit-testing a Distance dim line returns 'offset' (never 'move')
+        hit_id, hit_kind = win.canvas._hit_test_dimension((p_a[0] + p_b[0]) * 0.5, p_a[1] - 18.0)
+        assert hit_id == "D_GUI_1" and hit_kind == "offset", f"Got {(hit_id, hit_kind)}"
+
+        # Moving l0 shifts anchored dim automatically
+        l0.dx_mm = 25.0
+        l0.dy_mm = 10.0
+        win.canvas.sync_anchored_dimensions()
+        assert abs(dim0.points[0][0] / PT_PER_MM - 85.0) < 0.02
+        assert abs(dim0.points[0][1] / PT_PER_MM - 60.0) < 0.02
+
+        # Hiding l0 hides anchored dim & disables hit-testing
+        l0.visible = False
+        assert not win.canvas.is_dim_visible(dim0)
+        assert win.canvas._hit_test_dimension((dim0.points[0][0] + dim0.points[1][0]) * 0.5, dim0.points[0][1] - 18.0) == (None, "")
+        l0.visible = True
+        assert win.canvas.is_dim_visible(dim0)
+
+        # Undo dim add -> removes dim and hides child Dim sub-layer; Redo -> restores it
+        win.undo()
+        assert len(win.dimensions) == 0
+        assert not card0.dim_sub_wrap.isVisibleTo(card0)
+        win.redo()
+        assert len(win.dimensions) == 1
+        assert card0.dim_sub_wrap.isVisibleTo(card0)
+
         win.resize(1420, 820)
         win.show()
         app.processEvents()
@@ -326,6 +375,151 @@ def test_gui_smoke() -> None:
     print("GUI SMOKE TEST PASSED! Screenshot saved.")
 
 
+def test_ortho_projection_and_snap_priority() -> None:
+    from pdf_overlay.canvas_view import _apply_ortho
+
+    # Orthogonal projection must preserve exact snapped X on horizontal lock (NOT hypotenuse length!)
+    px, py = _apply_ortho((10.0, 20.0), (110.0, 40.0))
+    assert abs(px - 110.0) < 1e-6 and abs(py - 20.0) < 1e-6, f"Expected (110, 20), got {(px, py)}"
+    # Vertical lock preserves exact snapped Y
+    vx, vy = _apply_ortho((10.0, 20.0), (25.0, 120.0))
+    assert abs(vx - 10.0) < 1e-6 and abs(vy - 120.0) < 1e-6, f"Expected (10, 120), got {(vx, vy)}"
+
+    # Distance-weighted OSNAP: an END directly under cursor (0.3pt) beats a distant INT (11pt away)
+    segs = [
+        (0.0, 0.0, 10.0, 0.0),     # END at (10, 0)
+        (21.0, -5.0, 21.0, 5.0),   # vertical line crossing at (21, 0) -> INT 11pt away
+        (16.0, 0.0, 26.0, 0.0),    # horizontal line crossing at (21, 0)
+    ]
+    vidx = PageVectorIndex(segs)
+    res = vidx.find_snap_local(10.3, 0.0, radius_local=14.0)
+    assert res is not None and res[2] == "END" and abs(res[0] - 10.0) < 1e-5, f"Got {res}"
+
+    # When cursor is near the actual INT at (21, 0), INT wins cleanly
+    res_int = vidx.find_snap_local(21.2, 0.1, radius_local=14.0)
+    assert res_int is not None and res_int[2] == "INT" and abs(res_int[0] - 21.0) < 1e-5, f"Got {res_int}"
+
+
+def test_associative_dim_and_nested_ocg() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        p_arch = os.path.join(tmp, "Arch_Plan.pdf")
+        p_mep = os.path.join(tmp, "MEP_Plan.pdf")
+        create_cad_pdf_with_source_ocgs(p_arch, 420, 297, [60, 180], [50, 110], ["A-GRID", "A-WALL"])
+        create_cad_pdf_with_source_ocgs(p_mep, 420, 297, [60, 180], [50, 110], ["M-GRID", "M-DUCT"])
+
+        mgr = PDFDocumentManager()
+        try:
+            w_a, h_a = mgr.get_page_size(p_arch, 0)
+            w_m, h_m = mgr.get_page_size(p_mep, 0)
+            l_arch = LayerModel(
+                id="LA", file_path=p_arch, base_name="Arch_Plan.pdf", layer_name="Arch_Plan",
+                page_num=0, page_count=1, page_width_pt=w_a, page_height_pt=h_a,
+                visible=True, is_reference=True, color="#e52521", drawing_scale=100.0,
+            )
+            l_mep = LayerModel(
+                id="LM", file_path=p_mep, base_name="MEP_Plan.pdf", layer_name="MEP_Plan",
+                page_num=0, page_count=1, page_width_pt=w_m, page_height_pt=h_m,
+                visible=True, is_reference=False, color="#0066ff", drawing_scale=100.0,
+            )
+            mgr.get_vector_index(p_arch, 0)
+            mgr.get_vector_index(p_mep, 0)
+
+            # Active-layer tie-breaker: overlapping lines prefer preferred_layer_id
+            s_arch = find_snap_across_layers(
+                60.1 * PT_PER_MM, 50.1 * PT_PER_MM, 8.0, [l_arch, l_mep], mgr.vector_indices, 100.0,
+                preferred_layer_id=l_arch.id,
+            )
+            s_mep = find_snap_across_layers(
+                60.1 * PT_PER_MM, 50.1 * PT_PER_MM, 8.0, [l_arch, l_mep], mgr.vector_indices, 100.0,
+                preferred_layer_id=l_mep.id,
+            )
+            assert s_arch is not None and s_arch.layer_id == l_arch.id
+            assert s_mep is not None and s_mep.layer_id == l_mep.id
+
+            # Anchored dim on Arch + free sheet dim (unsnapped)
+            d_arch = DimensionItem(
+                id="DA", kind="distance",
+                points=[(60 * PT_PER_MM, 50 * PT_PER_MM), (180 * PT_PER_MM, 50 * PT_PER_MM)],
+                offset_pt=-20.0,
+                point_anchors=[
+                    {"layer_id": l_arch.id, "lx": 60 * PT_PER_MM, "ly": 50 * PT_PER_MM},
+                    {"layer_id": l_arch.id, "lx": 180 * PT_PER_MM, "ly": 50 * PT_PER_MM},
+                ],
+            )
+            d_free = DimensionItem(
+                id="DF", kind="distance",
+                points=[(60 * PT_PER_MM, 150 * PT_PER_MM), (180 * PT_PER_MM, 150 * PT_PER_MM)],
+                offset_pt=16.0,
+                point_anchors=[None, None],
+            )
+
+            # Move Arch layer -> d_arch follows, d_free stays fixed!
+            l_arch.dx_mm = 15.0
+            l_arch.dy_mm = 5.0
+            layers_map = {l_arch.id: l_arch, l_mep.id: l_mep}
+            assert d_arch.sync_from_layers(layers_map, 100.0)
+            assert not d_free.sync_from_layers(layers_map, 100.0)
+            assert abs(d_arch.points[0][0] / PT_PER_MM - 75.0) < 0.02
+            assert abs(d_arch.points[0][1] / PT_PER_MM - 55.0) < 0.02
+            assert abs(d_free.points[0][0] / PT_PER_MM - 60.0) < 0.02
+
+            # Child dim visibility & parent visibility
+            l_arch.dim_visible = False
+            assert not d_arch.is_visible_for_layers(layers_map)
+            assert d_free.is_visible_for_layers(layers_map)
+            l_arch.dim_visible = True
+            l_arch.visible = False
+            assert not d_arch.is_visible_for_layers(layers_map)
+            l_arch.visible = True
+            l_arch.dx_mm = 0.0
+            l_arch.dy_mm = 0.0
+            d_arch.sync_from_layers(layers_map, 100.0)
+
+            # Export PDF -> verify nested child OCG 'Arch_Plan - Dim' under 'Arch_Plan' + top-level 'Dimensions'
+            out_pdf = os.path.join(tmp, "nested_dim_ocg.pdf")
+            export_layered_pdf(
+                out_pdf, [l_arch, l_mep], [d_arch, d_free], mgr,
+                export_mode="raster_ocg", dpi=150,
+            )
+            doc = fitz.open(out_pdf)
+            try:
+                ui = doc.layer_ui_configs()
+                ui_pairs = [(c["text"], c["depth"]) for c in ui]
+                assert ui_pairs == [
+                    ("Arch_Plan", 0),
+                    ("Arch_Plan - Dim", 1),
+                    ("MEP_Plan", 0),
+                    ("Dimensions", 0),
+                ], f"Unexpected nested OCG UI tree: {ui_pairs}"
+
+                # Turn OFF parent 'Arch_Plan' while keeping 'Arch_Plan - Dim' ON -> OCMD AllOn must hide child dim too!
+                for c in ui:
+                    if c["text"] == "Arch_Plan - Dim":
+                        doc.set_layer_ui_config(c["number"], 0)  # ON
+                    else:
+                        doc.set_layer_ui_config(c["number"], 2)  # OFF (including parent Arch_Plan!)
+                pix = doc[0].get_pixmap(dpi=72, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape((pix.height, pix.width, 3))
+                assert int(arr.min()) >= 253, "Child Dim stayed visible even though parent PDF OCG was OFF!"
+
+                # Turn ON both 'Arch_Plan' and 'Arch_Plan - Dim' -> both visible; then turn OFF only 'Arch_Plan - Dim' -> fewer dark pixels!
+                for c in ui:
+                    doc.set_layer_ui_config(c["number"], 0 if c["text"] in ("Arch_Plan", "Arch_Plan - Dim") else 2)
+                arr_both = np.frombuffer(doc[0].get_pixmap(dpi=72, alpha=False).samples, dtype=np.uint8).reshape((pix.height, pix.width, 3)).copy()
+                for c in ui:
+                    doc.set_layer_ui_config(c["number"], 0 if c["text"] == "Arch_Plan" else 2)
+                arr_parent_only = np.frombuffer(doc[0].get_pixmap(dpi=72, alpha=False).samples, dtype=np.uint8).reshape((pix.height, pix.width, 3)).copy()
+                dark_both = int((arr_both.min(axis=2) < 240).sum())
+                dark_parent = int((arr_parent_only.min(axis=2) < 240).sum())
+                assert dark_both > dark_parent + 30, f"Child Dim pixels not toggled: both={dark_both}, parent_only={dark_parent}"
+            finally:
+                doc.close()
+        finally:
+            mgr.close_all()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
+    test_ortho_projection_and_snap_priority()
+    test_associative_dim_and_nested_ocg()
     test_gui_smoke()

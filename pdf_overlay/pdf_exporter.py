@@ -249,12 +249,26 @@ def _draw_dimensions_on_pdf(
     out_page: fitz.Page,
     dimensions: List[DimensionItem],
     ref_drawing_scale: float,
-) -> None:
-    """Export PDF-XChange-style dimensions onto a dedicated toggleable 'Dimensions' OCG layer."""
+    ocg_name: str = "Dimensions",
+    on: bool = True,
+    parent_ocg: Optional[int] = None,
+) -> Optional[int]:
+    """
+    Export PDF-XChange-style dimensions onto a toggleable OCG layer.
+    When `parent_ocg` is provided, creates a child OCG and binds content via an OCMD (AllOn)
+    so turning off the parent PDF layer automatically hides its child dimensions too.
+    Returns the created OCG xref.
+    """
     if not dimensions:
-        return
+        return None
 
-    dim_ocg = out_doc.add_ocg("Dimensions", on=True)
+    dim_ocg = out_doc.add_ocg(ocg_name, on=on)
+    content_oc = dim_ocg
+    if parent_ocg is not None:
+        try:
+            content_oc = out_doc.set_ocmd(ocgs=[parent_ocg, dim_ocg], policy="AllOn")
+        except Exception:
+            content_oc = dim_ocg
 
     for dim in dimensions:
         rgb = hex_to_rgb_norm(dim.color)
@@ -292,6 +306,15 @@ def _draw_dimensions_on_pdf(
                 shape.draw_line(e1_start, e1_end)
                 shape.draw_line(e2_start, e2_end)
 
+            # Subtle anchor dots at exact measured points p1, p2
+            if abs(off) > 0.5:
+                dot_r = max(0.4, lw * 0.95)
+                dot_shape = out_page.new_shape()
+                dot_shape.draw_circle(p1, dot_r)
+                dot_shape.draw_circle(p2, dot_r)
+                dot_shape.finish(color=None, fill=rgb, oc=content_oc)
+                dot_shape.commit()
+
             # Dimension line
             shape.draw_line(d1, d2)
 
@@ -312,9 +335,9 @@ def _draw_dimensions_on_pdf(
                     fitz.Point(d2.x - ux * aw - nx * ah, d2.y - uy * aw - ny * ah),
                 ]
                 shape.draw_polyline(a1)
-                shape.finish(color=rgb, fill=rgb, width=lw * 0.3, closePath=True, oc=dim_ocg)
+                shape.finish(color=rgb, fill=rgb, width=lw * 0.3, closePath=True, oc=content_oc)
                 shape.draw_polyline(a2)
-                shape.finish(color=rgb, fill=rgb, width=lw * 0.3, closePath=True, oc=dim_ocg)
+                shape.finish(color=rgb, fill=rgb, width=lw * 0.3, closePath=True, oc=content_oc)
             else:
                 # Architectural 45-degree slash tick
                 tx = (ux + nx) * 0.7071 * tick_sz
@@ -328,7 +351,7 @@ def _draw_dimensions_on_pdf(
                     fitz.Point(d2.x + tx, d2.y + ty),
                 )
 
-            shape.finish(color=rgb, width=lw, oc=dim_ocg)
+            shape.finish(color=rgb, width=lw, oc=content_oc)
             shape.commit()
 
             # Label with white background pill at midpoint
@@ -345,7 +368,7 @@ def _draw_dimensions_on_pdf(
             )
             bg_shape = out_page.new_shape()
             bg_shape.draw_rect(bg_rect)
-            bg_shape.finish(color=None, fill=(1, 1, 1), fill_opacity=0.88, oc=dim_ocg)
+            bg_shape.finish(color=None, fill=(1, 1, 1), fill_opacity=0.88, oc=content_oc)
             bg_shape.commit()
 
             out_page.insert_text(
@@ -354,7 +377,7 @@ def _draw_dimensions_on_pdf(
                 fontsize=fs,
                 fontname="helv",
                 color=rgb,
-                oc=dim_ocg,
+                oc=content_oc,
             )
 
         elif dim.kind == "perimeter" and len(dim.points) >= 2:
@@ -362,7 +385,7 @@ def _draw_dimensions_on_pdf(
             shape.draw_polyline(pts)
             for pt in pts:
                 shape.draw_circle(pt, max(1.8, lw * 1.8))
-            shape.finish(color=rgb, width=lw, oc=dim_ocg)
+            shape.finish(color=rgb, width=lw, oc=content_oc)
             shape.commit()
 
             # Place total label near the last point
@@ -372,7 +395,7 @@ def _draw_dimensions_on_pdf(
             bg_rect = fitz.Rect(anchor.x + 4, anchor.y - fs - 3, anchor.x + text_w + 10, anchor.y + 3)
             bg_shape = out_page.new_shape()
             bg_shape.draw_rect(bg_rect)
-            bg_shape.finish(color=rgb, fill=(1, 1, 1), fill_opacity=0.9, width=0.5, oc=dim_ocg)
+            bg_shape.finish(color=rgb, fill=(1, 1, 1), fill_opacity=0.9, width=0.5, oc=content_oc)
             bg_shape.commit()
             out_page.insert_text(
                 fitz.Point(anchor.x + 7, anchor.y - 2),
@@ -380,13 +403,13 @@ def _draw_dimensions_on_pdf(
                 fontsize=fs,
                 fontname="helv",
                 color=rgb,
-                oc=dim_ocg,
+                oc=content_oc,
             )
 
         elif dim.kind == "area" and len(dim.points) >= 3:
             pts = [fitz.Point(x, y) for x, y in dim.points]
             shape.draw_polyline(pts)
-            shape.finish(color=rgb, fill=rgb, fill_opacity=0.14, width=lw, closePath=True, oc=dim_ocg)
+            shape.finish(color=rgb, fill=rgb, fill_opacity=0.14, width=lw, closePath=True, oc=content_oc)
             shape.commit()
 
             cx = sum(p.x for p in pts) / len(pts)
@@ -401,7 +424,7 @@ def _draw_dimensions_on_pdf(
             )
             bg_shape = out_page.new_shape()
             bg_shape.draw_rect(bg_rect)
-            bg_shape.finish(color=rgb, fill=(1, 1, 1), fill_opacity=0.9, width=0.5, oc=dim_ocg)
+            bg_shape.finish(color=rgb, fill=(1, 1, 1), fill_opacity=0.9, width=0.5, oc=content_oc)
             bg_shape.commit()
             out_page.insert_text(
                 fitz.Point(cx - text_w * 0.5, cy + fs * 0.15),
@@ -409,8 +432,10 @@ def _draw_dimensions_on_pdf(
                 fontsize=fs,
                 fontname="helv",
                 color=rgb,
-                oc=dim_ocg,
+                oc=content_oc,
             )
+
+    return dim_ocg
 
 
 def _resolve_windows_font_file(font_family: str, bold: bool = False, italic: bool = False) -> Optional[str]:
@@ -445,10 +470,10 @@ def _draw_text_notes_on_pdf(
     out_doc: fitz.Document,
     out_page: fitz.Page,
     text_notes: List[TextNoteItem],
-) -> None:
+) -> Optional[int]:
     """Export Quick Text notes onto a dedicated toggleable 'Text Notes' OCG layer."""
     if not text_notes:
-        return
+        return None
 
     note_ocg = out_doc.add_ocg("Text Notes", on=True)
     registered_fonts: dict[str, Tuple[str, fitz.Font]] = {}
@@ -514,6 +539,23 @@ def _draw_text_notes_on_pdf(
                 oc=note_ocg,
             )
 
+    return note_ocg
+
+
+def _set_ocg_order(out_doc: fitz.Document, order_array_str: str) -> None:
+    """Set /OCProperties/D/Order so child Dim OCG layers nest cleanly inside their parent PDF OCG."""
+    cat = out_doc.pdf_catalog()
+    ocp_type, ocp_val = out_doc.xref_get_key(cat, "OCProperties")
+    if ocp_type == "xref":
+        ocp_xref = int(ocp_val.split()[0])
+        d_type, d_val = out_doc.xref_get_key(ocp_xref, "D")
+        if d_type == "xref":
+            out_doc.xref_set_key(int(d_val.split()[0]), "Order", order_array_str)
+        else:
+            out_doc.xref_set_key(ocp_xref, "D/Order", order_array_str)
+    elif ocp_type == "dict":
+        out_doc.xref_set_key(cat, "OCProperties/D/Order", order_array_str)
+
 
 def export_layered_pdf(
     output_path: str,
@@ -534,6 +576,10 @@ def export_layered_pdf(
     toggleable PDF Layer (OCG / Optional Content Group), compatible with Adobe Acrobat,
     PDF-XChange Editor, Foxit, Bluebeam, Chrome/Edge, etc.
 
+    Dimensions anchored to a single PDF layer are exported as a nested child OCG sub-layer
+    inside that PDF layer (and hide automatically when the parent layer is turned off).
+    Unanchored/sheet-level dimensions are exported onto a top-level 'Dimensions' OCG layer.
+
     All original messy CAD OCG layers inside source PDFs are completely stripped/flattened.
 
     Returns: (exported_layer_count, sheet_width_mm, sheet_height_mm)
@@ -545,6 +591,10 @@ def export_layered_pdf(
     ref_scale = ref_layer.drawing_scale
     sheet_w_pt = ref_layer.page_width_pt
     sheet_h_pt = ref_layer.page_height_pt
+
+    layers_by_id = {l.id: l for l in layers}
+    for dim in dimensions:
+        dim.sync_from_layers(layers_by_id, ref_scale)
 
     target_layers = layers if include_hidden_layers else [l for l in layers if l.visible]
     if not target_layers:
@@ -561,6 +611,7 @@ def export_layered_pdf(
 
     total_steps = len(target_layers) + 1
     exported_count = 0
+    exported_layer_entries: List[Tuple[LayerModel, int, str]] = []
 
     for idx, layer in enumerate(target_layers):
         if progress_cb:
@@ -642,6 +693,7 @@ def export_layered_pdf(
                         wrapped = f"q /{gs_name} gs\n{raw_stream}\nQ\n".encode("latin1")
                         out_doc.update_stream(c_xref, wrapped)
                 exported_count += 1
+                exported_layer_entries.append((layer, ocg_xref, ocg_name))
             finally:
                 clean_doc.close()
         else:
@@ -738,17 +790,74 @@ def export_layered_pdf(
                 wrapped = f"q /{gs_name} gs\n".encode("latin1") + raw + b"\nQ\n"
                 out_doc.update_stream(c_xref, wrapped)
             exported_count += 1
+            exported_layer_entries.append((layer, ocg_xref, ocg_name))
 
-    # Export Dimensions & Quick Text Notes on their own toggleable OCG Layers
+    # Export Dimensions: layer-anchored dims become nested child OCGs inside their parent PDF layer;
+    # unanchored / cross-layer dims export to the top-level 'Dimensions' OCG layer.
+    child_dim_ocgs: dict[str, int] = {}
+    global_dim_ocg: Optional[int] = None
     if export_dimensions and dimensions:
         if progress_cb:
             progress_cb(len(target_layers), total_steps, "Exporting Dimensions layer...")
-        _draw_dimensions_on_pdf(out_doc, out_page, dimensions, ref_scale)
+        exported_layer_ids = {l.id for l, _, _ in exported_layer_entries}
+        per_layer_dims: dict[str, List[DimensionItem]] = {}
+        global_dims: List[DimensionItem] = []
 
+        for dim in dimensions:
+            if not include_hidden_layers and not dim.is_visible_for_layers(layers_by_id):
+                continue
+            owner = dim.owner_layer_id()
+            if owner is not None and owner in exported_layer_ids:
+                per_layer_dims.setdefault(owner, []).append(dim)
+            else:
+                global_dims.append(dim)
+
+        for layer, parent_ocg, ocg_name in exported_layer_entries:
+            ldims = per_layer_dims.get(layer.id)
+            if not ldims:
+                continue
+            c_ocg = _draw_dimensions_on_pdf(
+                out_doc,
+                out_page,
+                ldims,
+                ref_scale,
+                ocg_name=f"{ocg_name} - Dim",
+                on=(layer.visible and layer.dim_visible),
+                parent_ocg=parent_ocg,
+            )
+            if c_ocg is not None:
+                child_dim_ocgs[layer.id] = c_ocg
+
+        if global_dims:
+            global_dim_ocg = _draw_dimensions_on_pdf(
+                out_doc,
+                out_page,
+                global_dims,
+                ref_scale,
+                ocg_name="Dimensions",
+                on=True,
+                parent_ocg=None,
+            )
+
+    note_ocg: Optional[int] = None
     if export_dimensions and text_notes:
         if progress_cb:
             progress_cb(len(target_layers), total_steps, "Exporting Text Notes layer...")
-        _draw_text_notes_on_pdf(out_doc, out_page, text_notes)
+        note_ocg = _draw_text_notes_on_pdf(out_doc, out_page, text_notes)
+
+    # Nest child Dim OCG sub-layers inside their parent PDF layers in /OCProperties/D/Order
+    if child_dim_ocgs:
+        order_tokens: List[str] = []
+        for layer, parent_ocg, _ in exported_layer_entries:
+            order_tokens.append(f"{parent_ocg} 0 R")
+            c_ocg = child_dim_ocgs.get(layer.id)
+            if c_ocg is not None:
+                order_tokens.append(f"[{c_ocg} 0 R]")
+        if global_dim_ocg is not None:
+            order_tokens.append(f"{global_dim_ocg} 0 R")
+        if note_ocg is not None:
+            order_tokens.append(f"{note_ocg} 0 R")
+        _set_ocg_order(out_doc, "[" + " ".join(order_tokens) + "]")
 
     if progress_cb:
         progress_cb(total_steps, total_steps, "Saving layered PDF file...")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 import numpy as np
@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QWheelEvent,
     qRgb,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from .models import DimensionItem, LayerModel, MM_PER_PT, PT_PER_MM, SnapResult, TextNoteItem, hex_to_rgb_tuple
 from .pdf_engine import PDFDocumentManager, recolor_rgb_on_white
@@ -29,15 +29,18 @@ from .vector_snap import find_snap_across_layers
 
 
 def _apply_ortho(p1: Tuple[float, float], p2: Tuple[float, float]) -> Tuple[float, float]:
-    """Snap p2 relative to p1 to nearest 45-degree multiple (0, 45, 90, ...)."""
+    """Project p2 relative to p1 orthogonally onto the nearest 45-degree axis (0, 45, 90, ...)."""
     dx = p2[0] - p1[0]
     dy = p2[1] - p1[1]
-    dist = math.hypot(dx, dy)
-    if dist < 1e-6:
+    if math.hypot(dx, dy) < 1e-6:
         return p2
     ang = math.atan2(dy, dx)
     snapped_ang = round(ang / (math.pi / 4.0)) * (math.pi / 4.0)
-    return (p1[0] + dist * math.cos(snapped_ang), p1[1] + dist * math.sin(snapped_ang))
+    ux = math.cos(snapped_ang)
+    uy = math.sin(snapped_ang)
+    # Orthogonal projection preserves exact X (for 0°/180°) and exact Y (for ±90°) of snapped p2!
+    proj = dx * ux + dy * uy
+    return (p1[0] + proj * ux, p1[1] + proj * uy)
 
 
 def _point_to_seg_dist(
@@ -97,6 +100,9 @@ class OverlayCanvasView(QWidget):
     layer_transformed = Signal(str, dict)  # (layer_id, old_transform_snapshot)
     layer_live_moved = Signal(str)
     dimensions_changed = Signal()
+    dim_added = Signal(dict)  # dim_dict
+    dim_edited = Signal(str, dict, dict)  # (dim_id, before_dict, after_dict)
+    dim_deleted = Signal(dict)  # dim_dict
     dim_selection_changed = Signal(object)  # DimensionItem or None
     text_place_requested = Signal(float, float)  # (sheet_x, sheet_y)
     text_edit_requested = Signal(str)  # note_id
@@ -157,11 +163,14 @@ class OverlayCanvasView(QWidget):
         self._drag_start_dx_mm: float = 0.0
         self._drag_start_dy_mm: float = 0.0
 
-        # Measurement drag/move tracking:
-        # _dim_drag_mode: "", "move", "offset", "vertex"
+        # Measurement drag/edit tracking (whole-dim free move is locked):
+        # _dim_drag_mode: "", "offset", "vertex"
         self._dim_drag_mode: str = ""
         self._dim_drag_vertex_idx: int = -1
         self._dim_drag_start_sheet: Tuple[float, float] = (0.0, 0.0)
+        self._dim_drag_start_screen: QPointF = QPointF()
+        self._dim_drag_started: bool = False
+        self._dim_drag_before_state: Optional[Dict[str, Any]] = None
         self._dim_drag_orig_points: List[Tuple[float, float]] = []
         self._dragging_note: bool = False
         self._note_drag_orig_xy: Tuple[float, float] = (0.0, 0.0)
@@ -172,6 +181,7 @@ class OverlayCanvasView(QWidget):
         # Multi-step tool buffers
         self._align_points: List[Tuple[float, float]] = []
         self._dim_points: List[Tuple[float, float]] = []
+        self._dim_anchors: List[Optional[Dict[str, Any]]] = []
         self._dim_placing_offset: bool = False
         self._dim_preview_offset: float = 14.0
 
@@ -199,6 +209,39 @@ class OverlayCanvasView(QWidget):
             if l.id == self.active_layer_id:
                 return l
         return self.layers[-1]
+
+    def layers_by_id(self) -> Dict[str, LayerModel]:
+        return {l.id: l for l in self.layers}
+
+    def sync_anchored_dimensions(self) -> None:
+        """Keep all layer-anchored dimension vertices synced with their owning layers' transforms."""
+        if not self.dimensions or not self.layers:
+            return
+        by_id = self.layers_by_id()
+        ref_scale = self.get_ref_scale()
+        for dim in self.dimensions:
+            dim.sync_from_layers(by_id, ref_scale)
+
+    def is_dim_visible(self, dim: DimensionItem, layers_map: Optional[Dict[str, LayerModel]] = None) -> bool:
+        by_id = layers_map if layers_map is not None else self.layers_by_id()
+        return dim.is_visible_for_layers(by_id)
+
+    def _make_anchor_for_point(
+        self, pt: Tuple[float, float], snap: Optional[SnapResult]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Build a per-vertex layer anchor when snapped to a PDF layer.
+        Unsnapped points (empty space) return None so they stay fixed on the sheet.
+        """
+        if snap is None:
+            return None
+        if math.hypot(pt[0] - snap.sheet_x, pt[1] - snap.sheet_y) < 1e-4:
+            return {"layer_id": snap.layer_id, "lx": float(snap.local_x), "ly": float(snap.local_y)}
+        layer = self.layers_by_id().get(snap.layer_id)
+        if layer is None:
+            return None
+        lx, ly = layer.sheet_to_local(pt[0], pt[1], self.get_ref_scale())
+        return {"layer_id": snap.layer_id, "lx": float(lx), "ly": float(ly)}
 
     def get_selected_dim(self) -> Optional[DimensionItem]:
         if not self.selected_dim_id:
@@ -378,8 +421,11 @@ class OverlayCanvasView(QWidget):
         self.tool = tool_name
         self._align_points.clear()
         self._dim_points.clear()
+        self._dim_anchors.clear()
         self._dim_placing_offset = False
         self._dim_drag_mode = ""
+        self._dim_drag_started = False
+        self._dim_drag_before_state = None
         self._current_snap = None
         if tool_name == "pan":
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -392,8 +438,11 @@ class OverlayCanvasView(QWidget):
     def cancel_current_action(self) -> None:
         self._align_points.clear()
         self._dim_points.clear()
+        self._dim_anchors.clear()
         self._dim_placing_offset = False
         self._dim_drag_mode = ""
+        self._dim_drag_started = False
+        self._dim_drag_before_state = None
         self.update()
 
     def _get_tool_instruction(self) -> str:
@@ -455,6 +504,8 @@ class OverlayCanvasView(QWidget):
             return None
         if self.tool == "drag_layer":
             return None
+        if self.tool == "dim_distance" and self._dim_placing_offset:
+            return None
         if self.tool == "pan" and self._dim_drag_mode != "vertex":
             return None
 
@@ -463,6 +514,7 @@ class OverlayCanvasView(QWidget):
 
         target_layers: List[LayerModel] = self.layers
         axis_only = False
+        preferred_layer_id: Optional[str] = active.id if active is not None else None
 
         if self.tool == "align_1pt":
             if len(self._align_points) == 0 and active is not None:
@@ -470,6 +522,7 @@ class OverlayCanvasView(QWidget):
             elif len(self._align_points) == 1 and active is not None:
                 others = [l for l in self.layers if l.id != active.id and l.visible]
                 target_layers = others if others else self.layers
+                preferred_layer_id = None
 
         elif self.tool in ("align_axis_x", "align_axis_y"):
             axis_only = True
@@ -478,6 +531,7 @@ class OverlayCanvasView(QWidget):
             elif len(self._align_points) == 1 and active is not None:
                 others = [l for l in self.layers if l.id != active.id and l.visible]
                 target_layers = others if others else self.layers
+                preferred_layer_id = None
 
         elif self.tool == "align_2pt":
             if len(self._align_points) < 2 and active is not None:
@@ -485,6 +539,7 @@ class OverlayCanvasView(QWidget):
             elif len(self._align_points) >= 2 and active is not None:
                 others = [l for l in self.layers if l.id != active.id and l.visible]
                 target_layers = others if others else self.layers
+                preferred_layer_id = None
 
         return find_snap_across_layers(
             sheet_x=sheet_x,
@@ -498,6 +553,7 @@ class OverlayCanvasView(QWidget):
             enable_mid=self.snap_mid,
             enable_axis=self.snap_axis,
             axis_only=axis_only,
+            preferred_layer_id=preferred_layer_id,
         )
 
     def _effective_cursor_point(self, modifiers: Qt.KeyboardModifier) -> Tuple[float, float]:
@@ -519,11 +575,11 @@ class OverlayCanvasView(QWidget):
 
     def _hit_test_selected_dim_handle(self, screen_pos: QPointF) -> Tuple[str, int]:
         """
-        Test handles on currently selected dimension in screen pixels.
+        Test handles on currently selected visible dimension in screen pixels.
         Returns (mode, vertex_idx): ("vertex", i), ("offset", -1), or ("", -1).
         """
         dim = self.get_selected_dim()
-        if dim is None:
+        if dim is None or not self.is_dim_visible(dim):
             return ("", -1)
         tol_px = 9.0
 
@@ -545,50 +601,54 @@ class OverlayCanvasView(QWidget):
 
     def _hit_test_dimension(self, sx: float, sy: float) -> Tuple[Optional[str], str]:
         """
-        Hit test all dimensions. Returns (dim_id, hit_kind) where hit_kind is
-        'offset' (on distance dim line) or 'move' (on body/label/edges).
+        Hit test visible dimensions. Whole-dim free dragging is locked:
+        - Distance dim line / label -> 'offset' (slide perpendicular only)
+        - Extension lines / perimeter / area -> 'select' (select only; edit via square vertex handles)
         """
         tol = 9.0 / max(0.05, self.zoom)
+        by_id = self.layers_by_id()
         for dim in reversed(self.dimensions):
+            if not dim.is_visible_for_layers(by_id):
+                continue
             if dim.kind == "distance" and len(dim.points) >= 2:
                 geom = _distance_dim_geometry(dim)
                 if geom is not None:
                     d1, d2, _, (nx, ny) = geom
-                    # Hit label area -> move whole dim
+                    # Hit label area -> slide offset perpendicularly only
                     fs = max(1.0, dim.font_size)
                     lbl_x = (d1[0] + d2[0]) * 0.5 + nx * (fs * 0.85)
                     lbl_y = (d1[1] + d2[1]) * 0.5 + ny * (fs * 0.85)
                     if math.hypot(sx - lbl_x, sy - lbl_y) <= max(tol * 1.4, fs * 1.8):
-                        return (dim.id, "move")
-                    # Hit dim line -> move whole dim (or offset handle handles offset)
+                        return (dim.id, "offset")
+                    # Hit dim line -> slide offset perpendicularly only
                     if _point_to_seg_dist(sx, sy, d1[0], d1[1], d2[0], d2[1]) <= tol:
-                        return (dim.id, "move")
-                    # Hit extension lines
+                        return (dim.id, "offset")
+                    # Hit extension lines -> select only (never move anchor points)
                     p1, p2 = dim.points[0], dim.points[1]
                     if (
                         _point_to_seg_dist(sx, sy, p1[0], p1[1], d1[0], d1[1]) <= tol
                         or _point_to_seg_dist(sx, sy, p2[0], p2[1], d2[0], d2[1]) <= tol
                     ):
-                        return (dim.id, "move")
+                        return (dim.id, "select")
             elif dim.kind == "perimeter" and len(dim.points) >= 2:
                 pts = dim.points
                 for i in range(len(pts) - 1):
                     a, b = pts[i], pts[i + 1]
                     if _point_to_seg_dist(sx, sy, a[0], a[1], b[0], b[1]) <= tol:
-                        return (dim.id, "move")
+                        return (dim.id, "select")
                 # Check near total label
                 last = pts[-1]
                 if math.hypot(sx - (last[0] + 10), sy - (last[1] - 8)) <= max(tol * 2.0, dim.font_size * 2.5):
-                    return (dim.id, "move")
+                    return (dim.id, "select")
             elif dim.kind == "area" and len(dim.points) >= 3:
                 pts = dim.points
                 if _point_in_polygon(sx, sy, pts):
-                    return (dim.id, "move")
+                    return (dim.id, "select")
                 n = len(pts)
                 for i in range(n):
                     a, b = pts[i], pts[(i + 1) % n]
                     if _point_to_seg_dist(sx, sy, a[0], a[1], b[0], b[1]) <= tol:
-                        return (dim.id, "move")
+                        return (dim.id, "select")
         return (None, "")
 
     # --- Mouse & Keyboard events ---
@@ -653,8 +713,13 @@ class OverlayCanvasView(QWidget):
                     self._dim_drag_mode = h_mode
                     self._dim_drag_vertex_idx = v_idx
                     self._dim_drag_start_sheet = (sx, sy)
+                    self._dim_drag_start_screen = pos
+                    self._dim_drag_started = False
+                    self._dim_drag_before_state = dim.to_dict()
                     self._dim_drag_orig_points = list(dim.points)
-                    self.setCursor(Qt.CursorShape.SizeAllCursor)
+                    self.setCursor(
+                        Qt.CursorShape.CrossCursor if h_mode == "vertex" else Qt.CursorShape.SizeVerCursor
+                    )
                     return
 
             # 2. Check clicking on a Quick Text note -> select & drag-move!
@@ -672,20 +737,35 @@ class OverlayCanvasView(QWidget):
                     )
                 return
 
-            # 3. Check clicking on any measurement object -> select & begin move drag!
+            # 3. Check clicking on any visible measurement object -> select (and slide offset if Distance dim line)
             hit_id, hit_kind = self._hit_test_dimension(sx, sy)
             if hit_id is not None:
                 self._set_selected_dim(hit_id)
                 dim = self.get_selected_dim()
                 if dim is not None:
-                    self._dim_drag_mode = hit_kind
-                    self._dim_drag_vertex_idx = -1
-                    self._dim_drag_start_sheet = (sx, sy)
-                    self._dim_drag_orig_points = list(dim.points)
-                    self.setCursor(Qt.CursorShape.SizeAllCursor)
-                    self.status_message.emit(
-                        f"Selected {dim.kind.title()} ({dim.format_value(self.get_ref_scale())}) — Drag to move, drag square handles to edit, press Delete to remove."
-                    )
+                    if hit_kind == "offset":
+                        self._dim_drag_mode = "offset"
+                        self._dim_drag_vertex_idx = -1
+                        self._dim_drag_start_sheet = (sx, sy)
+                        self._dim_drag_start_screen = pos
+                        self._dim_drag_started = False
+                        self._dim_drag_before_state = dim.to_dict()
+                        self._dim_drag_orig_points = list(dim.points)
+                        self.setCursor(Qt.CursorShape.SizeVerCursor)
+                        self.status_message.emit(
+                            f"Selected Distance ({dim.format_value(self.get_ref_scale())}) — "
+                            "Drag perpendicular to adjust offset, drag square handles to edit endpoints, press Delete to remove."
+                        )
+                    else:
+                        self._dim_drag_mode = ""
+                        self._dim_drag_vertex_idx = -1
+                        self._dim_drag_started = False
+                        self._dim_drag_before_state = None
+                        self.setCursor(Qt.CursorShape.ArrowCursor)
+                        self.status_message.emit(
+                            f"Selected {dim.kind.title()} ({dim.format_value(self.get_ref_scale())}) — "
+                            "Drag square handles to edit endpoints, press Delete to remove."
+                        )
                 return
 
             # 4. Empty canvas -> deselect and pan view
@@ -712,9 +792,10 @@ class OverlayCanvasView(QWidget):
         elif self.tool == "align_2pt":
             self._handle_align_2pt_click(pt)
         elif self.tool == "dim_distance":
-            self._handle_dim_distance_click(pt)
+            self._handle_dim_distance_click(pt, self._current_snap)
         elif self.tool in ("dim_perimeter", "dim_area"):
             self._dim_points.append(pt)
+            self._dim_anchors.append(self._make_anchor_for_point(pt, self._current_snap))
             self.update()
         elif self.tool == "calibrate_scale":
             self._handle_calibrate_click(pt)
@@ -755,6 +836,7 @@ class OverlayCanvasView(QWidget):
                 dy_pt = (pos.y() - self._drag_start_screen.y()) / max(1e-6, self.zoom)
                 active.dx_mm = round(self._drag_start_dx_mm + dx_pt * MM_PER_PT, 2)
                 active.dy_mm = round(self._drag_start_dy_mm + dy_pt * MM_PER_PT, 2)
+                self.sync_anchored_dimensions()
                 self.layer_live_moved.emit(active.id)
                 self.update()
             return
@@ -767,15 +849,15 @@ class OverlayCanvasView(QWidget):
                 self.update()
             return
 
-        # Dragging a selected measurement object (move whole, adjust offset, or move vertex with OSNAP!)
+        # Editing a selected measurement: only perpendicular offset OR individual vertex handle (with 4px threshold)
         if self._dim_drag_mode:
             dim = self.get_selected_dim()
             if dim is not None:
-                if self._dim_drag_mode == "move":
-                    ddx = sx - self._dim_drag_start_sheet[0]
-                    ddy = sy - self._dim_drag_start_sheet[1]
-                    dim.points = [(px + ddx, py + ddy) for px, py in self._dim_drag_orig_points]
-                elif self._dim_drag_mode == "offset" and dim.kind == "distance" and len(dim.points) >= 2:
+                if not self._dim_drag_started:
+                    if math.hypot(pos.x() - self._dim_drag_start_screen.x(), pos.y() - self._dim_drag_start_screen.y()) < 4.0:
+                        return
+                    self._dim_drag_started = True
+                if self._dim_drag_mode == "offset" and dim.kind == "distance" and len(dim.points) >= 2:
                     p1, p2 = dim.points[0], dim.points[1]
                     dx, dy = p2[0] - p1[0], p2[1] - p1[1]
                     length = math.hypot(dx, dy)
@@ -792,17 +874,30 @@ class OverlayCanvasView(QWidget):
                     pts = list(dim.points)
                     pts[self._dim_drag_vertex_idx] = (nx_pt, ny_pt)
                     dim.points = pts
+                    dim._ensure_anchors_aligned()
+                    dim.point_anchors[self._dim_drag_vertex_idx] = self._make_anchor_for_point(
+                        (nx_pt, ny_pt), self._current_snap
+                    )
                 self.update()
             return
 
         # Hover cursor feedback over measurements & text notes in Select/Pan mode
         if self.tool == "pan":
             h_mode, _ = self._hit_test_selected_dim_handle(pos)
-            if h_mode or self._hit_test_text_note(sx, sy):
+            if h_mode == "vertex":
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            elif h_mode == "offset":
+                self.setCursor(Qt.CursorShape.SizeVerCursor)
+            elif self._hit_test_text_note(sx, sy):
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
             else:
-                hit_id, _ = self._hit_test_dimension(sx, sy)
-                self.setCursor(Qt.CursorShape.SizeAllCursor if hit_id else Qt.CursorShape.ArrowCursor)
+                hit_id, hit_kind = self._hit_test_dimension(sx, sy)
+                if hit_id and hit_kind == "offset":
+                    self.setCursor(Qt.CursorShape.SizeVerCursor)
+                elif hit_id:
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
+                else:
+                    self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
             return
 
@@ -814,6 +909,7 @@ class OverlayCanvasView(QWidget):
             if length > 1e-6:
                 nx, ny = -dy / length, dx / length
                 self._dim_preview_offset = (sx - p1[0]) * nx + (sy - p1[1]) * ny
+            self._current_snap = None
             self.update()
             return
 
@@ -830,6 +926,7 @@ class OverlayCanvasView(QWidget):
             self._dragging_layer = False
             active = self.get_active_layer()
             if active is not None and self._drag_layer_old_snap is not None:
+                self.sync_anchored_dimensions()
                 self.layer_transformed.emit(active.id, self._drag_layer_old_snap)
             self._drag_layer_old_snap = None
             self.setCursor(Qt.CursorShape.SizeAllCursor if self.tool == "drag_layer" else Qt.CursorShape.ArrowCursor)
@@ -842,11 +939,19 @@ class OverlayCanvasView(QWidget):
             return
 
         if self._dim_drag_mode and event.button() == Qt.MouseButton.LeftButton:
+            was_edited = self._dim_drag_started
+            before_state = self._dim_drag_before_state
+            dim = self.get_selected_dim()
             self._dim_drag_mode = ""
             self._dim_drag_vertex_idx = -1
+            self._dim_drag_started = False
+            self._dim_drag_before_state = None
             self._current_snap = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.dimensions_changed.emit()
+            if was_edited and dim is not None:
+                if before_state is not None:
+                    self.dim_edited.emit(dim.id, before_state, dim.to_dict())
+                self.dimensions_changed.emit()
             self.update()
             return
 
@@ -899,6 +1004,7 @@ class OverlayCanvasView(QWidget):
                     active.dy_mm = round(active.dy_mm - step, 3)
                 elif key == Qt.Key.Key_Down:
                     active.dy_mm = round(active.dy_mm + step, 3)
+                self.sync_anchored_dimensions()
                 self.layer_transformed.emit(active.id, old_snap)
                 self.update()
                 return
@@ -926,6 +1032,7 @@ class OverlayCanvasView(QWidget):
             active.dx_mm = round(active.dx_mm + ddx_mm, 3)
             active.dy_mm = round(active.dy_mm + ddy_mm, 3)
             self._align_points.clear()
+            self.sync_anchored_dimensions()
             self.layer_transformed.emit(active.id, old_snap)
             self.status_message.emit(
                 f"1-Point Aligned '{active.layer_name}': dX={active.dx_mm:.2f} mm, dY={active.dy_mm:.2f} mm"
@@ -955,6 +1062,7 @@ class OverlayCanvasView(QWidget):
                 active.dy_mm = round(active.dy_mm + ddy_mm, 3)
                 msg = f"Aligned Axis Y of '{active.layer_name}': dY={active.dy_mm:.2f} mm"
             self._align_points.clear()
+            self.sync_anchored_dimensions()
             self.layer_transformed.emit(active.id, old_snap)
             self.status_message.emit(msg)
             self.update()
@@ -1027,6 +1135,7 @@ class OverlayCanvasView(QWidget):
         active.dx_mm = round(dx_pt * MM_PER_PT, 3)
         active.dy_mm = round(dy_pt * MM_PER_PT, 3)
 
+        self.sync_anchored_dimensions()
         self.layer_transformed.emit(active.id, old_snap)
         self.status_message.emit(
             f"2-Point Aligned '{active.layer_name}': Scale={eff:.4f}×, Rot={active.rotation_deg:.2f}°, "
@@ -1036,17 +1145,22 @@ class OverlayCanvasView(QWidget):
 
     # --- Dimension handlers ---
 
-    def _handle_dim_distance_click(self, pt: Tuple[float, float]) -> None:
+    def _handle_dim_distance_click(
+        self, pt: Tuple[float, float], snap: Optional[SnapResult] = None
+    ) -> None:
         if not self._dim_points:
             self._dim_points = [pt]
+            self._dim_anchors = [self._make_anchor_for_point(pt, snap)]
             self._dim_placing_offset = False
             self.update()
         elif not self._dim_placing_offset:
             if math.hypot(pt[0] - self._dim_points[0][0], pt[1] - self._dim_points[0][1]) < 0.5:
                 return
             self._dim_points.append(pt)
+            self._dim_anchors.append(self._make_anchor_for_point(pt, snap))
             self._dim_placing_offset = True
             self._dim_preview_offset = max(6.0, self.dim_font_size * 2.5)
+            self._current_snap = None
             self.update()
         else:
             self._commit_distance_dim(self._dim_preview_offset)
@@ -1064,19 +1178,26 @@ class OverlayCanvasView(QWidget):
             unit=self.dim_unit,
             precision=self.dim_precision,
             scale_denom=self.dim_scale_denom,
+            point_anchors=list(self._dim_anchors),
         )
         self.dimensions.append(dim)
         self._dim_points.clear()
+        self._dim_anchors.clear()
         self._dim_placing_offset = False
         self._set_selected_dim(dim.id)
+        self.dim_added.emit(dim.to_dict())
         self.dimensions_changed.emit()
-        self.status_message.emit(f"Added Dimension: {dim.format_value(self.get_ref_scale())}")
+        owner_id = dim.owner_layer_id()
+        owner = self.layers_by_id().get(owner_id) if owner_id else None
+        owner_suffix = f" [Linked to {owner.layer_name}]" if owner is not None else ""
+        self.status_message.emit(f"Added Dimension: {dim.format_value(self.get_ref_scale())}{owner_suffix}")
         self.update()
 
     def _finish_multi_dim(self) -> None:
         min_pts = 3 if self.tool == "dim_area" else 2
         if len(self._dim_points) < min_pts:
             self._dim_points.clear()
+            self._dim_anchors.clear()
             self.update()
             return
         kind = "area" if self.tool == "dim_area" else "perimeter"
@@ -1091,12 +1212,18 @@ class OverlayCanvasView(QWidget):
             unit=self.dim_unit,
             precision=self.dim_precision,
             scale_denom=self.dim_scale_denom,
+            point_anchors=list(self._dim_anchors),
         )
         self.dimensions.append(dim)
         self._dim_points.clear()
+        self._dim_anchors.clear()
         self._set_selected_dim(dim.id)
+        self.dim_added.emit(dim.to_dict())
         self.dimensions_changed.emit()
-        self.status_message.emit(f"Added {kind.title()}: {dim.format_value(self.get_ref_scale())}")
+        owner_id = dim.owner_layer_id()
+        owner = self.layers_by_id().get(owner_id) if owner_id else None
+        owner_suffix = f" [Linked to {owner.layer_name}]" if owner is not None else ""
+        self.status_message.emit(f"Added {kind.title()}: {dim.format_value(self.get_ref_scale())}{owner_suffix}")
         self.update()
 
     def _handle_calibrate_click(self, pt: Tuple[float, float]) -> None:
@@ -1114,8 +1241,13 @@ class OverlayCanvasView(QWidget):
     def delete_selected_dimension(self) -> None:
         if not self.selected_dim_id:
             return
+        target = self.get_selected_dim()
+        if target is None:
+            return
+        deleted_dict = target.to_dict()
         self.dimensions[:] = [d for d in self.dimensions if d.id != self.selected_dim_id]
         self._set_selected_dim(None)
+        self.dim_deleted.emit(deleted_dict)
         self.dimensions_changed.emit()
         self.status_message.emit("Deleted selected measurement.")
         self.update()
@@ -1151,6 +1283,10 @@ class OverlayCanvasView(QWidget):
 
         sw, sh = self.get_sheet_size()
         ref_scale = self.get_ref_scale()
+        by_id = self.layers_by_id()
+        # Ensure all layer-anchored dims reflect any latest transform (<0.3ms for 200 dims)
+        for dim in self.dimensions:
+            dim.sync_from_layers(by_id, ref_scale)
 
         painter.save()
         painter.translate(self.pan_x, self.pan_y)
@@ -1175,8 +1311,7 @@ class OverlayCanvasView(QWidget):
             cached = self._layer_images.get(layer.id)
             if cached is None:
                 continue
-            qimg, _, actual_dpi = cached
-            img_pt_scale = 72.0 / float(actual_dpi)
+            qimg, _, _actual_dpi = cached
             eff = layer.effective_scale(ref_scale)
             painter.save()
             painter.translate(layer.dx_mm * PT_PER_MM, layer.dy_mm * PT_PER_MM)
@@ -1188,8 +1323,8 @@ class OverlayCanvasView(QWidget):
             if layer.flip_v:
                 painter.translate(0.0, layer.page_height_pt)
                 painter.scale(1.0, -1.0)
-            painter.scale(img_pt_scale, img_pt_scale)
-            painter.drawImage(0, 0, qimg)
+            # Map rendered pixmap directly to exact PDF page rect to eliminate fractional pixel drift vs OSNAP
+            painter.drawImage(QRectF(0.0, 0.0, layer.page_width_pt, layer.page_height_pt), qimg)
             painter.restore()
 
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
@@ -1212,8 +1347,10 @@ class OverlayCanvasView(QWidget):
             painter.drawRect(QRectF(0, 0, active.page_width_pt * eff, active.page_height_pt * eff))
             painter.restore()
 
-        # Draw committed Dimensions
+        # Draw visible committed Dimensions (dims anchored to hidden layers or hidden child Dim layers are hidden)
         for dim in self.dimensions:
+            if not dim.is_visible_for_layers(by_id):
+                continue
             self._paint_dimension(painter, dim, ref_scale, is_selected=(dim.id == self.selected_dim_id))
 
         # Draw committed Quick Text Notes
@@ -1289,6 +1426,15 @@ class OverlayCanvasView(QWidget):
                     QPointF(p2[0] + nx * gap, p2[1] + ny * gap),
                     QPointF(d2.x() + nx * over, d2.y() + ny * over),
                 )
+
+            # Subtle origin dots at exact snapped anchor points p1, p2
+            if abs(off) > 0.5:
+                dot_r = max(0.4, lw * 0.95)
+                painter.setBrush(QBrush(col))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(p1[0], p1[1]), dot_r, dot_r)
+                painter.drawEllipse(QPointF(p2[0], p2[1]), dot_r, dot_r)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
 
             # Dimension line
             painter.setPen(pen)
@@ -1452,7 +1598,7 @@ class OverlayCanvasView(QWidget):
 
     def _paint_selected_dim_handles(self, painter: QPainter) -> None:
         dim = self.get_selected_dim()
-        if dim is None or self.tool != "pan":
+        if dim is None or self.tool != "pan" or not self.is_dim_visible(dim):
             return
 
         r = 4.0
@@ -1479,7 +1625,7 @@ class OverlayCanvasView(QWidget):
 
     def _paint_active_tool_overlay(self, painter: QPainter, ref_scale: float) -> None:
         inv_z = 1.0 / max(0.05, self.zoom)
-        cur_pt = self._effective_cursor_point(Qt.KeyboardModifier.NoModifier)
+        cur_pt = self._effective_cursor_point(QApplication.keyboardModifiers())
 
         if self.tool == "align_1pt" and len(self._align_points) == 1:
             p1 = self._align_points[0]
@@ -1627,7 +1773,12 @@ class OverlayCanvasView(QWidget):
         cx_mm = self._cursor_sheet[0] * MM_PER_PT
         cy_mm = self._cursor_sheet[1] * MM_PER_PT
         dim_sc_str = f"1:{self.dim_scale_denom:g}" if self.dim_scale_denom else f"Auto (1:{ref_scale:g})"
-        snap_str = f" | OSNAP: {self._current_snap.kind}" if self._current_snap else (" | OSNAP: ON" if self.osnap_enabled else " | OSNAP: OFF")
+        if self._current_snap:
+            snap_layer = self.layers_by_id().get(self._current_snap.layer_id)
+            lname = f" [{snap_layer.layer_name}]" if snap_layer is not None else ""
+            snap_str = f" | OSNAP: {self._current_snap.kind}{lname}"
+        else:
+            snap_str = " | OSNAP: ON" if self.osnap_enabled else " | OSNAP: OFF"
         hud = (
             f"Sheet: {sw * MM_PER_PT:.0f}×{sh * MM_PER_PT:.0f} mm (Ref 1:{ref_scale:g}) | "
             f"Dim Scale: {dim_sc_str} | Zoom: {self.zoom * 100:.0f}% | "
