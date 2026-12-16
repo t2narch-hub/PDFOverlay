@@ -244,6 +244,30 @@ def _register_extgstate(
         out_doc.xref_set_key(page_xref, f"Resources/ExtGState/{gs_name}", f"{gs_xref} 0 R")
 
 
+def _register_oc_property(
+    out_doc: fitz.Document,
+    out_page: fitz.Page,
+    prop_name: str,
+    ocg_xref: int,
+) -> None:
+    """Register an OCG xref inside out_page /Resources/Properties for nested /OC BDC marking."""
+    page_xref = out_page.xref
+    res_type, res_val = out_doc.xref_get_key(page_xref, "Resources")
+    if res_type == "xref":
+        res_xref = int(res_val.split()[0])
+        p_type, p_val = out_doc.xref_get_key(res_xref, "Properties")
+        if p_type == "xref":
+            out_doc.xref_set_key(int(p_val.split()[0]), prop_name, f"{ocg_xref} 0 R")
+        else:
+            out_doc.xref_set_key(res_xref, f"Properties/{prop_name}", f"{ocg_xref} 0 R")
+    else:
+        p_type, p_val = out_doc.xref_get_key(page_xref, "Resources/Properties")
+        if p_type == "xref":
+            out_doc.xref_set_key(int(p_val.split()[0]), prop_name, f"{ocg_xref} 0 R")
+        else:
+            out_doc.xref_set_key(page_xref, f"Resources/Properties/{prop_name}", f"{ocg_xref} 0 R")
+
+
 def _draw_dimensions_on_pdf(
     out_doc: fitz.Document,
     out_page: fitz.Page,
@@ -255,8 +279,9 @@ def _draw_dimensions_on_pdf(
 ) -> Optional[int]:
     """
     Export PDF-XChange-style dimensions onto a toggleable OCG layer.
-    When `parent_ocg` is provided, creates a child OCG and binds content via an OCMD (AllOn)
-    so turning off the parent PDF layer automatically hides its child dimensions too.
+    When `parent_ocg` is provided, wraps all emitted dimension content streams in an outer
+    `/OC /Parent BDC ... EMC` block so turning off the parent PDF layer hides child dims
+    in every PDF renderer (MuPDF, PDF-XChange, Adobe Acrobat, Foxit, Bluebeam).
     Returns the created OCG xref.
     """
     if not dimensions:
@@ -264,11 +289,7 @@ def _draw_dimensions_on_pdf(
 
     dim_ocg = out_doc.add_ocg(ocg_name, on=on)
     content_oc = dim_ocg
-    if parent_ocg is not None:
-        try:
-            content_oc = out_doc.set_ocmd(ocgs=[parent_ocg, dim_ocg], policy="AllOn")
-        except Exception:
-            content_oc = dim_ocg
+    before_contents = set(out_page.get_contents()) if parent_ocg is not None else set()
 
     for dim in dimensions:
         rgb = hex_to_rgb_norm(dim.color)
@@ -434,6 +455,15 @@ def _draw_dimensions_on_pdf(
                 color=rgb,
                 oc=content_oc,
             )
+
+    if parent_ocg is not None:
+        prop_name = f"OC_P{parent_ocg}"
+        _register_oc_property(out_doc, out_page, prop_name, parent_ocg)
+        prefix = f"/OC /{prop_name} BDC\n".encode("latin1")
+        for c_xref in out_page.get_contents():
+            if c_xref not in before_contents:
+                raw = out_doc.xref_stream(c_xref)
+                out_doc.update_stream(c_xref, prefix + raw + b"\nEMC\n")
 
     return dim_ocg
 
