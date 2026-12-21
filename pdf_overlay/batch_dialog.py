@@ -475,6 +475,15 @@ class BatchOverlayDialog(QDialog):
         )
         self.chk_ignore_subfolders.toggled.connect(self._on_params_changed)
         r_mr.addWidget(self.chk_ignore_subfolders)
+
+        self.chk_history_filter_dir1 = QCheckBox("Only drawings in Target Folder")
+        self.chk_history_filter_dir1.setChecked(cfg.history_filter_to_dir1)
+        self.chk_history_filter_dir1.setToolTip(
+            "When History Pool (Folder 2, e.g. full CN folder) is set, only compare drawings that exist in Target Folder (Folder 1).\n"
+            "Uncheck to compare ALL drawings across both folders."
+        )
+        self.chk_history_filter_dir1.toggled.connect(self._on_params_changed)
+        r_mr.addWidget(self.chk_history_filter_dir1)
         r_mr.addStretch()
         in_lay.addWidget(self.match_rule_row_widget)
 
@@ -756,6 +765,7 @@ class BatchOverlayDialog(QDialog):
         self.history_cmp_row_widget.setVisible(is_hist)
         self.match_rule_row_widget.setVisible(is_two or is_hist)
         self.chk_ignore_subfolders.setVisible(is_two)
+        self.chk_history_filter_dir1.setVisible(is_hist)
 
         if is_single:
             self.lbl_dir1.setText("Input Folder:")
@@ -766,10 +776,10 @@ class BatchOverlayDialog(QDialog):
             self.lbl_dir2.setText("Folder 2:")
             self.edit_dir2.setPlaceholderText("Select second folder with matching PDF drawings...")
         else:
-            self.lbl_dir1.setText("Project Folder:")
-            self.edit_dir1.setPlaceholderText("Select project root folder (or baseline folder)...")
-            self.lbl_dir2.setText("Extra Folder:")
-            self.edit_dir2.setPlaceholderText("Optional: 2nd folder with update revisions (leave empty for 1 root folder)...")
+            self.lbl_dir1.setText("Target Folder:")
+            self.edit_dir1.setPlaceholderText("Select target drawings folder (or single project root)...")
+            self.lbl_dir2.setText("History Pool:")
+            self.edit_dir2.setPlaceholderText("Optional: full project/CN folder to look up older & newer revisions...")
 
         self._sync_match_rule_controls()
         self._update_layer_labels()
@@ -893,6 +903,7 @@ class BatchOverlayDialog(QDialog):
             match_prefix_len=int(self.spn_match_prefix.value()),
             ignore_subfolders=self.chk_ignore_subfolders.isChecked(),
             history_compare_mode=str(self.cmb_history_cmp.currentData() or "both"),
+            history_filter_to_dir1=self.chk_history_filter_dir1.isChecked(),
             output_dir=self.edit_out.text().strip(),
             recursive=self.chk_recursive.isChecked(),
             overwrite=self.chk_overwrite.isChecked(),

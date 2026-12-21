@@ -1014,20 +1014,60 @@ def test_batch_revision_history_mode() -> None:
         assert any("solo_-.pdf" in r[0] and "Single rev" in r[1] for r in unm_reasons)
         assert any("CN-048" in r[0] and "CN-066" in r[2] for r in unm_reasons)
 
-        # 2) Separate 2 folders combined in Revision History mode (Baseline + Updates folder)
-        upd_root = os.path.join(tmp, "UpdatesOnly")
-        os.makedirs(upd_root, exist_ok=True)
-        _create_multipage_cad_pdf(os.path.join(upd_root, "filename1_E.pdf"), [(210, 297)])
-        cfg_two_hist = BatchConfig(
+        # 2) Separate 2 folders combined in Revision History mode (Target Folder nested inside parent CN pool!)
+        cn_root = os.path.join(tmp, "CN_Pool")
+        arch_target = os.path.join(cn_root, "CN-078", "Architural Drawings")
+        cn_other = os.path.join(cn_root, "CN-001", "General")
+        os.makedirs(arch_target, exist_ok=True)
+        os.makedirs(cn_other, exist_ok=True)
+        # Target drawing in CN-078 (Rev D) + its older history in CN-001 (Rev -, Rev B)
+        _create_multipage_cad_pdf(os.path.join(arch_target, "AED_AR_6606_D.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(cn_other, "AED_AR_6606_-.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(cn_other, "AED_AR_6606_B.pdf"), [(210, 297)])
+        # Unrelated contract docs in CN-001 (must be excluded when history_filter_to_dir1=True!)
+        _create_multipage_cad_pdf(os.path.join(cn_other, "01 40_Quality Requirements_F.pdf"), [(210, 297)])
+        _create_multipage_cad_pdf(os.path.join(cn_other, "01 40_Quality Requirements_G.pdf"), [(210, 297)])
+
+        cfg_scoped = BatchConfig(
             mode="revision_history",
-            input_dir_1=baseline,
-            input_dir_2=upd_root,
+            input_dir_1=arch_target,
+            input_dir_2=cn_root,
             output_dir=out_dir,
-            history_compare_mode="first_vs_latest",
+            history_compare_mode="both",
+            history_filter_to_dir1=True,
         )
-        scan_two_hist = scan_batch_pairs(cfg_two_hist)
-        assert len(scan_two_hist.pairs) == 1
-        assert os.path.basename(scan_two_hist.pairs[0].output_path) == "filename1_-_vs_E_overlay.pdf"
+        scan_scoped = scan_batch_pairs(cfg_scoped)
+        assert len(scan_scoped.pairs) == 2, f"Expected only 2 pairs for AED_AR_6606, got {scan_scoped.pairs}"
+        assert len(scan_scoped.unmatched) == 0, f"Expected 0 self-duplicates, got {scan_scoped.unmatched}"
+        scoped_outs = sorted((p.rel_dir, os.path.basename(p.output_path)) for p in scan_scoped.pairs)
+        assert scoped_outs == [
+            ("01_Latest_2_Revs", "AED_AR_6606_B_vs_D_overlay.pdf"),
+            ("02_First_vs_Latest", "AED_AR_6606_-_vs_D_overlay.pdf"),
+        ]
+
+        # When history_filter_to_dir1=False -> includes Quality Requirements too (4 pairs)
+        cfg_unscoped = BatchConfig(
+            mode="revision_history",
+            input_dir_1=arch_target,
+            input_dir_2=cn_root,
+            output_dir=out_dir,
+            history_compare_mode="both",
+            history_filter_to_dir1=False,
+        )
+        assert len(scan_batch_pairs(cfg_unscoped).pairs) == 4
+
+        # Mode 2 nested folder guard: arch_target inside cn_root must NOT pair AED_AR_6606_D with itself!
+        cfg_m2_nested = BatchConfig(
+            mode="two_folders",
+            input_dir_1=arch_target,
+            input_dir_2=cn_root,
+            output_dir=out_dir,
+            ignore_subfolders=True,
+        )
+        scan_m2_nested = scan_batch_pairs(cfg_m2_nested)
+        assert len(scan_m2_nested.pairs) == 1
+        assert os.path.abspath(scan_m2_nested.pairs[0].file1_path) != os.path.abspath(scan_m2_nested.pairs[0].file2_path)
+        assert os.path.basename(scan_m2_nested.pairs[0].file2_path) == "AED_AR_6606_B.pdf"
 
         # 3) Headless GUI smoke test for Revision History mode & RAM cache
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1035,6 +1075,8 @@ def test_batch_revision_history_mode() -> None:
         dlg = BatchOverlayDialog(initial_config=cfg_both)
         assert dlg.btn_mode_history.isChecked()
         assert dlg.history_cmp_row_widget.isVisibleTo(dlg)
+        assert dlg.chk_history_filter_dir1.isVisibleTo(dlg)
+        assert dlg.chk_history_filter_dir1.isChecked()
         assert not dlg.chk_ignore_subfolders.isVisibleTo(dlg)
         assert dlg.tbl_matched.rowCount() == 8
         assert len(dlg._dir_cache) == 1

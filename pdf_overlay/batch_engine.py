@@ -39,6 +39,7 @@ class BatchConfig:
     match_prefix_len: int = 25
     ignore_subfolders: bool = False
     history_compare_mode: str = "both"  # "latest_two", "first_vs_latest", "both"
+    history_filter_to_dir1: bool = True  # When Folder 2 is set, only compare drawings present in Folder 1
     output_dir: str = ""
     recursive: bool = True
     overwrite: bool = False
@@ -493,35 +494,69 @@ def scan_batch_pairs(
         dir1_label = os.path.basename(os.path.normpath(config.input_dir_1)) if config.input_dir_1 else "Folder_1"
         dir2_label = os.path.basename(os.path.normpath(config.input_dir_2)) if config.input_dir_2 else "Folder_2"
 
-        # Group all PDFs by base drawing key -> rev_rank -> list of candidate entries
+        # Group PDFs by base drawing key -> rev_rank -> list of candidate entries
         by_drawing: Dict[str, Dict[str, Any]] = {}
-        combined_sources: List[Tuple[int, str, List[Tuple[str, str]]]] = [(0, dir1_label, pdfs_1)]
-        if pdfs_2:
-            combined_sources.append((1, dir2_label, pdfs_2))
+        seen_abs_paths: set[str] = set()
+        dir1_keys: set[str] = set()
+        eff_rule = config.match_rule if config.match_rule != "exact" else "smart_revision"
 
-        for src_idx, src_label, pdf_list in combined_sources:
-            for rel, full in pdf_list:
-                stem = os.path.splitext(os.path.basename(rel))[0]
-                if stem.lower().endswith("_overlay"):
-                    continue
-                base_key, rev_label, rev_rank = extract_revision_info(
-                    stem,
-                    match_rule=config.match_rule if config.match_rule != "exact" else "smart_revision",
-                    delimiter=config.match_delimiter,
-                    prefix_len=config.match_prefix_len,
-                )
-                d_key = base_key.lower()
-                disp_rel = f"[{src_label}] {rel}" if has_dir2 else rel
-                grp = by_drawing.setdefault(d_key, {"base": base_key, "revs": {}})
-                grp["revs"].setdefault(rev_rank, []).append({
-                    "rel": disp_rel,
-                    "raw_rel": rel,
-                    "full": full,
-                    "stem": stem,
-                    "rev_label": rev_label,
-                    "rev_rank": rev_rank,
-                    "src_idx": src_idx,
-                })
+        # Pass 1: Folder 1 (Target / Project Folder)
+        for rel, full in pdfs_1:
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            if stem.lower().endswith("_overlay"):
+                continue
+            abs_norm = os.path.normcase(os.path.abspath(full))
+            seen_abs_paths.add(abs_norm)
+            base_key, rev_label, rev_rank = extract_revision_info(
+                stem,
+                match_rule=eff_rule,
+                delimiter=config.match_delimiter,
+                prefix_len=config.match_prefix_len,
+            )
+            d_key = base_key.lower()
+            dir1_keys.add(d_key)
+            disp_rel = f"[{dir1_label}] {rel}" if has_dir2 else rel
+            grp = by_drawing.setdefault(d_key, {"base": base_key, "revs": {}})
+            grp["revs"].setdefault(rev_rank, []).append({
+                "rel": disp_rel,
+                "raw_rel": rel,
+                "full": full,
+                "stem": stem,
+                "rev_label": rev_label,
+                "rev_rank": rev_rank,
+                "src_idx": 0,
+            })
+
+        # Pass 2: Folder 2 (Optional History / Reference Archive Folder)
+        for rel, full in pdfs_2:
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            if stem.lower().endswith("_overlay"):
+                continue
+            # Skip identical file on disk (e.g. when Folder 1 is a subfolder inside Folder 2)
+            abs_norm = os.path.normcase(os.path.abspath(full))
+            if abs_norm in seen_abs_paths:
+                continue
+            seen_abs_paths.add(abs_norm)
+            base_key, rev_label, rev_rank = extract_revision_info(
+                stem,
+                match_rule=eff_rule,
+                delimiter=config.match_delimiter,
+                prefix_len=config.match_prefix_len,
+            )
+            d_key = base_key.lower()
+            if config.history_filter_to_dir1 and d_key not in dir1_keys:
+                continue
+            disp_rel = f"[{dir2_label}] {rel}"
+            grp = by_drawing.setdefault(d_key, {"base": base_key, "revs": {}})
+            grp["revs"].setdefault(rev_rank, []).append({
+                "rel": disp_rel,
+                "raw_rel": rel,
+                "full": full,
+                "stem": stem,
+                "rev_label": rev_label,
+                "rev_rank": rev_rank,
+                "src_idx": 1,
+            })
 
         cmp_mode = config.history_compare_mode or "both"
 
@@ -625,6 +660,22 @@ def scan_batch_pairs(
         if prefetched_pdfs_2 is not None
         else collect_pdfs(config.input_dir_2, config.recursive, exclude_dir=out_dir)
     )
+
+    # Prevent matching a file with itself if Folder 1 is nested inside Folder 2 (or vice versa)
+    if config.input_dir_1 and config.input_dir_2:
+        d1_norm = os.path.normcase(os.path.abspath(config.input_dir_1))
+        d2_norm = os.path.normcase(os.path.abspath(config.input_dir_2))
+        if d1_norm != d2_norm:
+            if _is_subpath_norm(d1_norm, d2_norm):
+                pdfs_2 = [
+                    (r, f) for (r, f) in pdfs_2
+                    if not _is_subpath_norm(os.path.normcase(os.path.abspath(f)), d1_norm)
+                ]
+            elif _is_subpath_norm(d2_norm, d1_norm):
+                pdfs_1 = [
+                    (r, f) for (r, f) in pdfs_1
+                    if not _is_subpath_norm(os.path.normcase(os.path.abspath(f)), d2_norm)
+                ]
 
     dir1_label = os.path.basename(os.path.normpath(config.input_dir_1)) if config.input_dir_1 else "Folder_1"
     dir2_label = os.path.basename(os.path.normpath(config.input_dir_2)) if config.input_dir_2 else "Folder_2"
