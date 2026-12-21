@@ -3,7 +3,10 @@ name: Build Windows EXE
 on:
   push:
     branches: ["main"]
-    tags: ["v*"]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:
@@ -17,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -34,6 +39,27 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTHONPATH: .
         run: pytest -v
+
+      - name: Stamp build metadata into pdf_overlay/_build_info.py
+        shell: pwsh
+        run: |
+          $env:UPD_SHA = $env:GITHUB_SHA.Substring(0, 7)
+          $env:UPD_TIME = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          @'
+          import os
+          from pathlib import Path
+
+          sha = os.environ["UPD_SHA"]
+          ts = os.environ["UPD_TIME"]
+          content = (
+              '"""Build metadata stamped automatically by CI."""\n\n'
+              f'BUILD_SHA = "{sha}"\n'
+              f'BUILD_TIME = "{ts}"\n'
+              'RELEASE_TAG = "latest"\n'
+          )
+          Path("pdf_overlay/_build_info.py").write_text(content, encoding="utf-8")
+          print(f"Stamped pdf_overlay/_build_info.py: sha={sha} time={ts}")
+          '@ | python -
 
       - name: Build single-file PDFOverlayTool.exe
         run: |
@@ -73,11 +99,55 @@ jobs:
             --exclude-module tkinter `
             main.py
 
+      - name: Generate update manifest (version.json)
+        shell: pwsh
+        run: |
+          $env:UPD_REPO = $env:GITHUB_REPOSITORY
+          @'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          import pdf_overlay
+
+          exe = Path("PDFOverlayTool.exe")
+          h = hashlib.sha256()
+          with exe.open("rb") as fh:
+              for chunk in iter(lambda: fh.read(262144), b""):
+                  h.update(chunk)
+          sha256_hex = h.hexdigest().lower()
+          size_bytes = exe.stat().st_size
+          repo = os.environ["UPD_REPO"]
+          try:
+              log_out = subprocess.check_output(
+                  ["git", "log", "-n", "5", "--pretty=format:- %s"],
+                  text=True,
+                  encoding="utf-8",
+              ).strip()
+          except Exception:
+              log_out = f"PDFOverlay v{pdf_overlay.__version__} ({pdf_overlay.__build_sha__})"
+          manifest = {
+              "version": pdf_overlay.__version__,
+              "commit_sha": pdf_overlay.__build_sha__,
+              "build_time": pdf_overlay.__build_time__,
+              "sha256": sha256_hex,
+              "size_bytes": size_bytes,
+              "download_url": f"https://github.com/{repo}/releases/download/latest/PDFOverlayTool.exe",
+              "release_page_url": f"https://github.com/{repo}/releases/tag/latest",
+              "notes": log_out,
+          }
+          Path("version.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          '@ | python -
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PDFOverlayTool-Windows-EXE
-          path: PDFOverlayTool.exe
+          path: |
+            PDFOverlayTool.exe
+            version.json
           retention-days: 30
 
       - name: Publish / Update Latest Windows Release
@@ -87,11 +157,11 @@ jobs:
         run: |
           $tag = "latest"
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $notes = "Automated single-file Windows x64 build from commit ``$shortSha``. Download **PDFOverlayTool.exe** directly and double-click to run (no Python or external dependencies required)."
+          $notes = "Automated single-file Windows x64 build from commit ``$shortSha``. Download **PDFOverlayTool.exe** directly and double-click to run (or use built-in in-app Auto-Update)."
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "PDFOverlayTool.exe" --clobber
+            gh release upload $tag "PDFOverlayTool.exe" "version.json" --clobber
             gh release edit $tag --notes $notes --target main
           } else {
-            gh release create $tag "PDFOverlayTool.exe" --title "PDFOverlay Latest (Windows .exe)" --notes $notes --target main
+            gh release create $tag "PDFOverlayTool.exe" "version.json" --title "PDFOverlay Latest (Windows .exe)" --notes $notes --target main
           }

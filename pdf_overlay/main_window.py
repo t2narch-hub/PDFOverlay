@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from PySide6.QtCore import QPoint, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -47,6 +49,15 @@ from .pdf_engine import PDFDocumentManager
 from .pdf_exporter import ExportCancelledError, export_layered_pdf
 from .resources import qss_url, resource_path
 from .ui_widgets import CenteredVectorButton, ChromeTabBar, FloatingProgressCard, FluentComboBox, FluentMenu, format_duration
+from .update_dialog import UpdateDialog, make_update_icon
+from .updater import (
+    AppUpdateController,
+    ReleaseInfo,
+    cleanup_old_update_artifacts,
+    current_exe_path,
+    current_version_label,
+    launch_windows_self_update,
+)
 
 
 class ExportWorker(QThread):
@@ -549,6 +560,14 @@ class MainWindow(QMainWindow):
         self._last_batch_config: Optional[BatchConfig] = None
         self._progress_dlg: Optional[QProgressDialog] = None
 
+        self._ui_settings = QSettings("PDFOverlayTool", "PDFOverlay")
+        cleanup_old_update_artifacts()
+        self._manual_update_check = False
+        self.updater = AppUpdateController(parent=self)
+        self.updater.update_available.connect(self._on_update_available)
+        self.updater.up_to_date.connect(self._on_up_to_date)
+        self.updater.check_failed.connect(self._on_update_check_failed)
+
         self._build_ui()
         self._build_menus()
         self._build_primary_toolbar()
@@ -558,6 +577,9 @@ class MainWindow(QMainWindow):
         # Start with 1 clean workspace tab
         self.create_new_tab(switch_to=True)
         self.set_status("Ready. Click '+ Add PDFs', open project(s) (.pdfovl), or drag & drop files here.")
+
+        if self._ui_settings.value("updates/auto_check", True, type=bool):
+            QTimer.singleShot(2500, lambda: self.updater.check_async(manual=False))
 
     @property
     def active_tab(self) -> Optional[ProjectTabState]:
@@ -628,6 +650,23 @@ class MainWindow(QMainWindow):
         self.btn_new_tab.clicked.connect(lambda: self.create_new_tab(switch_to=True))
         tab_strip_lay.addWidget(self.btn_new_tab, 0, Qt.AlignmentFlag.AlignVCenter)
         tab_strip_lay.addStretch(1)
+
+        # Non-intrusive tonal Update Available pill (hidden until a newer build is detected)
+        self.btn_update = QPushButton("Update")
+        self.btn_update.setObjectName("UpdatePillBtn")
+        self.btn_update.setFixedHeight(26)
+        self.btn_update.setIconSize(QSize(14, 14))
+        self.btn_update.setIcon(make_update_icon("#1d4ed8", size=14))
+        self.btn_update.setStyleSheet(
+            "QPushButton#UpdatePillBtn { background-color: #dbeafe; color: #1d4ed8; "
+            "border: 1px solid #93c5fd; border-radius: 13px; padding: 0 11px 0 8px; "
+            "font-size: 12px; font-weight: 600; }"
+            "QPushButton#UpdatePillBtn:hover { background-color: #bfdbfe; }"
+        )
+        self.btn_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update.setVisible(False)
+        self.btn_update.clicked.connect(self._open_update_dialog)
+        tab_strip_lay.addWidget(self.btn_update, 0, Qt.AlignmentFlag.AlignVCenter)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.layer_panel)
@@ -1108,6 +1147,19 @@ class MainWindow(QMainWindow):
         act_shortcuts = QAction("Shortcuts && Workflow Guide", self)
         act_shortcuts.triggered.connect(self.show_help_dialog)
         m_help.addAction(act_shortcuts)
+
+        m_help.addSeparator()
+        act_check_upd = QAction("Check for Updates...", self)
+        act_check_upd.triggered.connect(self._check_for_updates_manual)
+        m_help.addAction(act_check_upd)
+
+        act_auto_upd = QAction("Check for Updates on Startup", self)
+        act_auto_upd.setCheckable(True)
+        act_auto_upd.setChecked(self._ui_settings.value("updates/auto_check", True, type=bool))
+        act_auto_upd.toggled.connect(
+            lambda checked: self._ui_settings.setValue("updates/auto_check", bool(checked))
+        )
+        m_help.addAction(act_auto_upd)
 
         m_help.addSeparator()
         act_about = QAction("About PDF Overlay Tool...", self)
@@ -3104,13 +3156,78 @@ class MainWindow(QMainWindow):
         elif btn_report is not None and clicked == btn_report:
             self._open_local_path(report_path)
 
+    # --- In-App Online Auto-Updater ---
+
+    def _check_for_updates_manual(self) -> None:
+        self._manual_update_check = True
+        self.updater.check_async(manual=True)
+
+    def _on_update_available(self, info: object) -> None:
+        if not isinstance(info, ReleaseInfo):
+            return
+        self.btn_update.setText(f"Update v{info.version}")
+        self.btn_update.setToolTip("New PDF Overlay Tool version available — click to update")
+        self.btn_update.setVisible(True)
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self._open_update_dialog(info)
+
+    def _on_up_to_date(self, cur_label: str) -> None:
+        self._manual_update_check = False
+        QMessageBox.information(
+            self,
+            "PDF Overlay Tool is Up to Date",
+            f"You are running the latest version ({cur_label}).",
+        )
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._manual_update_check = False
+        QMessageBox.warning(
+            self,
+            "Update Check Failed",
+            f"Could not check for updates right now:\n{err}",
+        )
+
+    def _open_update_dialog(self, info: object = None) -> None:
+        release = info if isinstance(info, ReleaseInfo) else self.updater.latest_release
+        if release is None:
+            self._check_for_updates_manual()
+            return
+        dlg = UpdateDialog(
+            release=release,
+            updater=self.updater,
+            on_apply_callback=self._apply_staged_update,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _apply_staged_update(self, staged_exe_path: str) -> None:
+        """Confirm unsaved tabs, stop background jobs, launch Windows EXE swapper, and quit cleanly."""
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.request_cancel()
+            self._batch_worker.wait(3000)
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self._export_worker.request_cancel()
+            self._export_worker.wait(3000)
+        for idx in range(len(self._tabs)):
+            if not self._confirm_close_tab(idx):
+                return
+        self.doc_manager.close_all()
+        exe = current_exe_path()
+        if exe is not None and sys.platform == "win32":
+            launch_windows_self_update(exe, Path(staged_exe_path))
+            self.updater.shutdown()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
     # --- Help & About Dialogs ---
 
     def show_about_dialog(self) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle("About PDF Architectural Drawing Overlay Tool")
         dlg.setModal(True)
-        dlg.resize(410, 240)
+        dlg.resize(420, 250)
 
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(20, 18, 20, 16)
@@ -3131,7 +3248,7 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(3)
         lbl_name = QLabel(f"<b>PDF Architectural Drawing Overlay Tool</b>")
         lbl_name.setStyleSheet("font-size: 14px; color: #0f172a;")
-        lbl_ver = QLabel(f"Version {__version__} (Windows Portable)")
+        lbl_ver = QLabel(f"Version {current_version_label()} (Windows Portable)")
         lbl_ver.setStyleSheet("font-size: 12px; color: #475569;")
         lbl_author = QLabel("<b>Author: Tu Thanh Nhan</b>")
         lbl_author.setStyleSheet("font-size: 13px; color: #1d4ed8; margin-top: 2px;")
@@ -3151,9 +3268,18 @@ class MainWindow(QMainWindow):
         desc.setStyleSheet("font-size: 11.5px; color: #374151; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 9px;")
         lay.addWidget(desc)
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        btns.accepted.connect(dlg.accept)
-        lay.addWidget(btns)
+        footer = QHBoxLayout()
+        btn_upd = QPushButton("Check for Updates")
+        btn_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_upd.clicked.connect(lambda: (dlg.accept(), self._check_for_updates_manual()))
+        footer.addWidget(btn_upd)
+        footer.addStretch()
+        btn_ok = QPushButton("OK")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ok.clicked.connect(dlg.accept)
+        footer.addWidget(btn_ok)
+        lay.addLayout(footer)
         dlg.exec()
 
     def show_help_dialog(self) -> None:
@@ -3179,6 +3305,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:
+        self.updater.shutdown()
         running_batch = self._batch_worker is not None and self._batch_worker.isRunning()
         running_export = self._export_worker is not None and self._export_worker.isRunning()
         if running_batch or running_export:
