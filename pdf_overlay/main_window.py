@@ -1383,6 +1383,7 @@ class MainWindow(QMainWindow):
     def _apply_global_style(self) -> None:
         down_icon = qss_url(os.path.join("assets", "chevron_down.png"))
         up_icon = qss_url(os.path.join("assets", "chevron_up.png"))
+        check_icon = qss_url(os.path.join("assets", "check_white.png"))
         self.setStyleSheet(
             f"""
             QMainWindow, QDialog {{
@@ -1439,6 +1440,45 @@ class MainWindow(QMainWindow):
                 color: #111827;
                 background: transparent;
                 font-size: 12px;
+            }}
+            QCheckBox, QRadioButton {{
+                spacing: 6px;
+            }}
+            QCheckBox::indicator {{
+                width: 15px;
+                height: 15px;
+                border-radius: 3px;
+                border: 1.5px solid #94a3b8;
+                background: #ffffff;
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: #2563eb;
+            }}
+            QCheckBox::indicator:checked {{
+                background: #2563eb;
+                border-color: #2563eb;
+                image: url("{check_icon}");
+            }}
+            QCheckBox::indicator:disabled {{
+                background: #f1f5f9;
+                border-color: #cbd5e1;
+            }}
+            QRadioButton::indicator {{
+                width: 14px;
+                height: 14px;
+                border-radius: 8px;
+                border: 1.5px solid #94a3b8;
+                background: #ffffff;
+            }}
+            QRadioButton::indicator:hover {{
+                border-color: #2563eb;
+            }}
+            QRadioButton::indicator:checked {{
+                width: 8px;
+                height: 8px;
+                border-radius: 8px;
+                border: 4.5px solid #2563eb;
+                background: #ffffff;
             }}
             QStatusBar {{
                 background: #f8fafc;

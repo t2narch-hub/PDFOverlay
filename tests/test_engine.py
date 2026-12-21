@@ -877,7 +877,43 @@ def test_batch_smart_match_rules() -> None:
         assert len(scan_batch_pairs(BatchConfig(mode="two_folders", input_dir_1=sf1, input_dir_2=sf2, ignore_subfolders=False)).pairs) == 0
         assert len(scan_batch_pairs(BatchConfig(mode="two_folders", input_dir_1=sf1, input_dir_2=sf2, ignore_subfolders=True)).pairs) == 1
 
-        # 5) Headless BatchOverlayDialog Mode 2 Match Rule controls smoke test
+        # 5) Real-world _- (Rev -) + multiple revisions (_A & _B) in Folder 2 + no double __overlay.pdf
+        m1 = os.path.join(tmp, "Combined")
+        m2 = os.path.join(tmp, "20261218 Fit out package")
+        m_out = os.path.join(tmp, "MBSIR_Out")
+        os.makedirs(m1, exist_ok=True)
+        os.makedirs(m2, exist_ok=True)
+        for fn in (
+            "AED_AR_BSM_CD-FO_0100_B03_-.pdf",
+            "AED_AR_BSM_CD-FO_0101_B02_-.pdf",
+            "AED_AR_BSM_CD-FO_0102_B02M_-.pdf",
+        ):
+            _create_multipage_cad_pdf(os.path.join(m1, fn), [(210, 297)])
+        for fn in (
+            "AED_AR_BSM_CD-FO_0100_B03_A.pdf",
+            "AED_AR_BSM_CD-FO_0101_B02_A.pdf",
+            "AED_AR_BSM_CD-FO_0101_B02_B.pdf",  # newer rev B supersedes A
+            "AED_AR_BSM_CD-FO_0102_B02M_A.pdf",
+        ):
+            _create_multipage_cad_pdf(os.path.join(m2, fn), [(210, 297)])
+
+        assert normalize_match_key("AED_AR_BSM_CD-FO_0100_B03_-", "smart_revision") == "AED_AR_BSM_CD-FO_0100_B03"
+        assert normalize_match_key("AED_AR_BSM_CD-FO_0100_B03_-", "prefix_chars", prefix_len=26) == "AED_AR_BSM_CD-FO_0100_B03"
+
+        for rule_cfg in (
+            BatchConfig(mode="two_folders", input_dir_1=m1, input_dir_2=m2, output_dir=m_out, match_rule="smart_revision"),
+            BatchConfig(mode="two_folders", input_dir_1=m1, input_dir_2=m2, output_dir=m_out, match_rule="prefix_chars", match_prefix_len=26),
+        ):
+            m_scan = scan_batch_pairs(rule_cfg)
+            assert len(m_scan.pairs) == 3, f"Expected all 3 pairs for {rule_cfg.match_rule}, got {m_scan.pairs}"
+            p0101 = next(p for p in m_scan.pairs if p.base_name == "AED_AR_BSM_CD-FO_0101_B02")
+            assert os.path.basename(p0101.file2_path) == "AED_AR_BSM_CD-FO_0101_B02_B.pdf"
+            assert all("__overlay.pdf" not in os.path.basename(p.output_path) for p in m_scan.pairs)
+            assert len(m_scan.unmatched) == 1
+            assert "Superseded" in m_scan.unmatched[0].reason
+            assert os.path.basename(m_scan.unmatched[0].full_path) == "AED_AR_BSM_CD-FO_0101_B02_A.pdf"
+
+        # 6) Headless BatchOverlayDialog Mode 2 Match Rule controls smoke test
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])
         dlg = BatchOverlayDialog(initial_config=cfg_smart)

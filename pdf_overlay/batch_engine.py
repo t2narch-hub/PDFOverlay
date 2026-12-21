@@ -20,9 +20,9 @@ _RE_EXPLICIT_REV = re.compile(
     r"(?:[\s_-]+(?:rev(?:ision)?[\s._-]*[a-z0-9]{1,3}|r\d{1,3}[a-z]?|v\d{1,3})|_+[cpt]\d{1,2})$",
     re.IGNORECASE,
 )
-# 3. Underscore numeric/alpha revision suffix: _5, _6, _07, _A (underscore only — preserves -001 sheet numbers!)
+# 3. Underscore revision suffix: _-, _0, _5, _6, _07, _A, _B (underscore only — preserves -001 sheet numbers!)
 _RE_UNDERSCORE_REV = re.compile(
-    r"_+(?:\d{1,2}|[a-z])$",
+    r"_+(?:\d{1,2}|[a-z]|-)$",
     re.IGNORECASE,
 )
 
@@ -115,10 +115,10 @@ def normalize_match_key(
     Extract a normalized drawing match key from a PDF filename stem (without .pdf).
     Rules:
     - "exact": keep full stem as-is
-    - "smart_revision": strip trailing AEC revision tokens (_6, _R01, -RevA, [2], (Rev2), _C01)
+    - "smart_revision": strip trailing AEC revision tokens (_-, _6, _A, _R01, -RevA, [2], (Rev2), _C01)
       while preserving hyphenated drawing numbers like DPA-AR-DWG-BA-1100-B1-001
     - "delimiter": keep text before first occurrence of `delimiter` (e.g. '_' or ' - ')
-    - "prefix_chars": keep first `prefix_len` characters
+    - "prefix_chars": keep first `prefix_len` characters (trimming trailing separator)
     """
     raw = stem.strip()
     if not raw or match_rule == "exact":
@@ -127,14 +127,14 @@ def normalize_match_key(
     if match_rule == "delimiter":
         delim = delimiter or "_"
         if delim in raw:
-            left = raw.split(delim, 1)[0].strip(" .")
+            left = raw.split(delim, 1)[0].rstrip(" _-.").lstrip(" .")
             if left:
                 return left
         return raw
 
     if match_rule == "prefix_chars":
         n = max(1, int(prefix_len))
-        cut = raw[:n].strip(" .")
+        cut = raw[:n].rstrip(" _-.").lstrip(" .")
         return cut or raw
 
     # Default: "smart_revision"
@@ -144,7 +144,7 @@ def normalize_match_key(
     if m_br and m_br.start() >= 2:
         s = s[: m_br.start()].rstrip(" _-.")
 
-    # Pass 2: strip at most ONE trailing revision suffix (explicit keyword or _<1-2 digits/letter>)
+    # Pass 2: strip at most ONE trailing revision suffix (explicit keyword or _- / _<1-2 digits/letter>)
     m_exp = _RE_EXPLICIT_REV.search(s)
     if m_exp and m_exp.start() >= 2:
         s = s[: m_exp.start()].rstrip(" _-.")
@@ -154,6 +154,36 @@ def normalize_match_key(
             s = s[: m_us.start()].rstrip(" _-.")
 
     return s or raw
+
+
+def _revision_sort_key(stem: str, base_key: str) -> Tuple[int, int, str, str]:
+    """
+    Natural AEC revision ranking key (higher tuple = newer revision):
+      unrevised / _-  <  numeric (_0, _1, ..., _10)  <  alphabetic (_A, _B, ..., _AA)  <  mixed
+    """
+    if base_key and stem.lower().startswith(base_key.lower()):
+        rem = stem[len(base_key):]
+    else:
+        rem = stem
+
+    tok = rem.strip(" _[]()")
+    if not tok or tok in ("-", "--"):
+        return (0, 0, "", stem.lower())
+
+    # Strip optional leading Rev/R/Ver/V/C/P/T keyword when followed by revision number/letter
+    m_kw = re.match(r"^(?:rev(?:ision)?|ver|r|v|c|p|t)[\s._-]*([a-z0-9-]+)$", tok, re.IGNORECASE)
+    if m_kw and not (len(tok) <= 2 and tok.isalpha()):
+        tok = m_kw.group(1)
+
+    if tok in ("-", "--"):
+        return (0, 0, "", stem.lower())
+    if tok.isdigit():
+        return (1, int(tok), "", stem.lower())
+    if tok.isalpha():
+        return (2, len(tok), tok.upper(), stem.lower())
+    # Alphanumeric fallback (e.g. 1A, 2B) — zero-pad digits for natural comparison
+    nat = re.sub(r"\d+", lambda m: m.group(0).zfill(6), tok.upper())
+    return (3, len(nat), nat, stem.lower())
 
 
 def _is_subpath(path: str, parent: str) -> bool:
@@ -200,7 +230,7 @@ def _collect_pdfs(root_dir: str, recursive: bool, exclude_dir: str = "") -> List
 
 
 def _resolve_output_path(output_dir: str, rel_dir: str, base_stem: str) -> str:
-    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", base_stem.strip()) or "overlay"
+    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", base_stem.strip()).rstrip(" _-.") or "overlay"
     fname = f"{safe_stem}_overlay.pdf"
     if not output_dir:
         return os.path.join(rel_dir, fname) if rel_dir and rel_dir != "." else fname
@@ -209,54 +239,35 @@ def _resolve_output_path(output_dir: str, rel_dir: str, base_stem: str) -> str:
     return os.path.join(output_dir, fname)
 
 
-def _build_folder_match_map(
-    pdfs: List[Tuple[str, str]],
-    config: BatchConfig,
-    side_label: str,
+def _pick_latest_revision_index(
+    indices: List[int],
+    entries: List[Dict[str, Any]],
+    dir_label: str,
     unmatched_out: List[BatchUnmatched],
-) -> Dict[Tuple[str, str], Tuple[str, str, str]]:
+) -> int:
     """
-    Build map: (scope_rel_dir_norm, key_lower) -> (rel_path, full_path, display_base_key)
-    Includes collision protection: if two files in the same folder collapse to the same
-    normalized key (e.g. Sheet_01.pdf and Sheet_02.pdf), they fall back to their exact stems
-    so distinct drawings are never wrongly merged.
+    When a single folder contains multiple revisions of the same drawing (e.g. _A and _B),
+    select the newest revision and record older ones in unmatched_out as superseded.
     """
-    # Step 1: initial bucket by normalized key
-    buckets: Dict[Tuple[str, str], List[Tuple[str, str, str, str]]] = {}
-    for rel, full in pdfs:
-        rel_dir = "" if config.ignore_subfolders else os.path.dirname(rel)
-        stem = os.path.splitext(os.path.basename(rel))[0]
-        norm_key = normalize_match_key(
-            stem,
-            match_rule=config.match_rule,
-            delimiter=config.match_delimiter,
-            prefix_len=config.match_prefix_len,
+    if len(indices) == 1:
+        return indices[0]
+    ranked = sorted(
+        indices,
+        key=lambda idx: _revision_sort_key(entries[idx]["stem"], entries[idx]["norm_key"]),
+        reverse=True,
+    )
+    winner = ranked[0]
+    winner_name = os.path.basename(entries[winner]["full"])
+    for loser in ranked[1:]:
+        unmatched_out.append(
+            BatchUnmatched(
+                rel_path=entries[loser]["rel"],
+                full_path=entries[loser]["full"],
+                side=f"Older rev in {dir_label}",
+                reason=f"Superseded by newer revision '{winner_name}'",
+            )
         )
-        b_key = (os.path.normcase(rel_dir), norm_key.lower())
-        buckets.setdefault(b_key, []).append((rel, full, stem, norm_key))
-
-    result: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
-    for b_key, items in buckets.items():
-        if len(items) == 1:
-            rel, full, _stem, norm_key = items[0]
-            result[b_key] = (rel, full, norm_key)
-        else:
-            # Collision inside same folder -> fall back to exact stem for each item
-            scope_dir = b_key[0]
-            for rel, full, stem, _norm_key in items:
-                exact_k = (scope_dir, stem.lower())
-                if exact_k not in result:
-                    result[exact_k] = (rel, full, stem)
-                else:
-                    unmatched_out.append(
-                        BatchUnmatched(
-                            rel_path=rel,
-                            full_path=full,
-                            side=f"Duplicate in {side_label}",
-                            reason=f"Duplicate filename key '{stem}' inside '{side_label}'",
-                        )
-                    )
-    return result
+    return winner
 
 
 def scan_batch_pairs(config: BatchConfig) -> BatchScanResult:
@@ -372,7 +383,10 @@ def scan_batch_pairs(config: BatchConfig) -> BatchScanResult:
                 )
         return scan
 
-    # Mode 2: Two separate folders matched via config.match_rule
+    # Mode 2: Two separate folders — 3-stage smart pairing:
+    # Stage 1: Exact filename matches first
+    # Stage 2: Distinct-sheet collision protection (e.g. Sheet_01 + Sheet_02 vs Sheet_01_6 + Sheet_02_6)
+    # Stage 3: Normalized key matches with automatic Latest-Revision selection (e.g. _B > _A > _-)
     pdfs_1 = _collect_pdfs(config.input_dir_1, config.recursive, exclude_dir=out_dir)
     pdfs_2 = _collect_pdfs(config.input_dir_2, config.recursive, exclude_dir=out_dir)
 
@@ -382,57 +396,159 @@ def scan_batch_pairs(config: BatchConfig) -> BatchScanResult:
         dir1_label = f"{dir1_label}_1"
         dir2_label = f"{dir2_label}_2"
 
-    map_1 = _build_folder_match_map(pdfs_1, config, dir1_label, scan.unmatched)
-    map_2 = _build_folder_match_map(pdfs_2, config, dir2_label, scan.unmatched)
-
-    all_keys = sorted(set(map_1.keys()) | set(map_2.keys()))
-    for k in all_keys:
-        it1 = map_1.get(k)
-        it2 = map_2.get(k)
-        if it1 is not None and it2 is not None:
-            rel1, full1, base1 = it1
-            rel2, full2, _base2 = it2
-            first_full, second_full = (full2, full1) if config.swapped else (full1, full2)
-            def_l1, def_l2 = (dir2_label, dir1_label) if config.swapped else (dir1_label, dir2_label)
-            l1_name = config.ocg1_override.strip() or def_l1
-            l2_name = config.ocg2_override.strip() or def_l2
-            if l1_name == l2_name:
-                l1_name = f"{l1_name} (1)"
-                l2_name = f"{l2_name} (2)"
-            ref_rel = rel2 if config.swapped else rel1
-            rel_dir = "" if config.ignore_subfolders else os.path.dirname(ref_rel)
-            base_stem = base1
-            out_path = _resolve_output_path(out_dir, rel_dir, base_stem)
-            scan.pairs.append(
-                BatchPair(
-                    rel_dir=rel_dir,
-                    base_name=base_stem,
-                    file1_path=first_full,
-                    file2_path=second_full,
-                    layer1_name=l1_name,
-                    layer2_name=l2_name,
-                    output_path=out_path,
-                    output_exists=bool(out_dir and os.path.exists(out_path)),
-                )
+    def _make_entries(pdfs: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for rel, full in pdfs:
+            scope_dir = "" if config.ignore_subfolders else os.path.normcase(os.path.dirname(rel))
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            norm_key = normalize_match_key(
+                stem,
+                match_rule=config.match_rule,
+                delimiter=config.match_delimiter,
+                prefix_len=config.match_prefix_len,
             )
-        elif it1 is not None:
+            out.append({
+                "rel": rel,
+                "full": full,
+                "stem": stem,
+                "norm_key": norm_key,
+                "exact_k": (scope_dir, stem.lower()),
+                "norm_k": (scope_dir, norm_key.lower()),
+            })
+        return out
+
+    e1 = _make_entries(pdfs_1)
+    e2 = _make_entries(pdfs_2)
+    used_1: set[int] = set()
+    used_2: set[int] = set()
+    matched_idx_pairs: List[Tuple[int, int, str]] = []  # (idx1, idx2, clean_base_name)
+
+    # Stage 1: Exact filename matches
+    ex1_map: Dict[Tuple[str, str], List[int]] = {}
+    ex2_map: Dict[Tuple[str, str], List[int]] = {}
+    for i, item in enumerate(e1):
+        ex1_map.setdefault(item["exact_k"], []).append(i)
+    for j, item in enumerate(e2):
+        ex2_map.setdefault(item["exact_k"], []).append(j)
+
+    for ek in sorted(set(ex1_map.keys()) & set(ex2_map.keys())):
+        i = ex1_map[ek][0]
+        j = ex2_map[ek][0]
+        used_1.add(i)
+        used_2.add(j)
+        # If exact match also has a revision suffix (rare), keep stem as base_name
+        matched_idx_pairs.append((i, j, e1[i]["stem"]))
+
+    # Helper to build norm_k buckets from still-unused items
+    def _unused_norm_buckets(entries: List[Dict[str, Any]], used: set[int]) -> Dict[Tuple[str, str], List[int]]:
+        b: Dict[Tuple[str, str], List[int]] = {}
+        for idx, item in enumerate(entries):
+            if idx not in used:
+                b.setdefault(item["norm_k"], []).append(idx)
+        return b
+
+    # Stage 2: Distinct-sheet collision protection
+    # If multiple files in Folder 1 share a norm_k (e.g. Sheet_01 & Sheet_02 -> Sheet),
+    # check if their exact_k matches a norm_k in Folder 2 (e.g. Sheet_01_6 -> Sheet_01).
+    if config.match_rule != "exact":
+        nb1 = _unused_norm_buckets(e1, used_1)
+        nb2 = _unused_norm_buckets(e2, used_2)
+        for nk, idxs1 in list(nb1.items()):
+            if len(idxs1) <= 1:
+                continue
+            if any(e1[i]["exact_k"] in nb2 for i in idxs1):
+                for i in idxs1:
+                    ek = e1[i]["exact_k"]
+                    cands2 = [j for j in nb2.get(ek, []) if j not in used_2]
+                    if cands2:
+                        w2 = _pick_latest_revision_index(cands2, e2, dir2_label, scan.unmatched)
+                        used_1.add(i)
+                        for j in cands2:
+                            used_2.add(j)
+                        matched_idx_pairs.append((i, w2, e1[i]["stem"]))
+
+        nb1 = _unused_norm_buckets(e1, used_1)
+        nb2 = _unused_norm_buckets(e2, used_2)
+        for nk, idxs2 in list(nb2.items()):
+            if len(idxs2) <= 1:
+                continue
+            if any(e2[j]["exact_k"] in nb1 for j in idxs2):
+                for j in idxs2:
+                    ek = e2[j]["exact_k"]
+                    cands1 = [i for i in nb1.get(ek, []) if i not in used_1]
+                    if cands1:
+                        w1 = _pick_latest_revision_index(cands1, e1, dir1_label, scan.unmatched)
+                        used_2.add(j)
+                        for i in cands1:
+                            used_1.add(i)
+                        matched_idx_pairs.append((w1, j, e2[j]["stem"]))
+
+    # Stage 3: Normalized key matching with Latest-Revision selection
+    nb1 = _unused_norm_buckets(e1, used_1)
+    nb2 = _unused_norm_buckets(e2, used_2)
+    for nk in sorted(set(nb1.keys()) & set(nb2.keys())):
+        idxs1 = nb1[nk]
+        idxs2 = nb2[nk]
+        w1 = _pick_latest_revision_index(idxs1, e1, dir1_label, scan.unmatched)
+        w2 = _pick_latest_revision_index(idxs2, e2, dir2_label, scan.unmatched)
+        for i in idxs1:
+            used_1.add(i)
+        for j in idxs2:
+            used_2.add(j)
+        matched_idx_pairs.append((w1, w2, e1[w1]["norm_key"]))
+
+    # Build BatchPair list
+    for i, j, base_stem in matched_idx_pairs:
+        it1 = e1[i]
+        it2 = e2[j]
+        first_full, second_full = (it2["full"], it1["full"]) if config.swapped else (it1["full"], it2["full"])
+        def_l1, def_l2 = (dir2_label, dir1_label) if config.swapped else (dir1_label, dir2_label)
+        l1_name = config.ocg1_override.strip() or def_l1
+        l2_name = config.ocg2_override.strip() or def_l2
+        if l1_name == l2_name:
+            l1_name = f"{l1_name} (1)"
+            l2_name = f"{l2_name} (2)"
+        ref_rel = it2["rel"] if config.swapped else it1["rel"]
+        rel_dir = "" if config.ignore_subfolders else os.path.dirname(ref_rel)
+        clean_base = base_stem.rstrip(" _-.") or base_stem
+        out_path = _resolve_output_path(out_dir, rel_dir, clean_base)
+        scan.pairs.append(
+            BatchPair(
+                rel_dir=rel_dir,
+                base_name=clean_base,
+                file1_path=first_full,
+                file2_path=second_full,
+                layer1_name=l1_name,
+                layer2_name=l2_name,
+                output_path=out_path,
+                output_exists=bool(out_dir and os.path.exists(out_path)),
+            )
+        )
+
+    # Stage 4: Remaining unmatched files
+    for i, item in enumerate(e1):
+        if i not in used_1:
             scan.unmatched.append(
                 BatchUnmatched(
-                    rel_path=it1[0],
-                    full_path=it1[1],
+                    rel_path=item["rel"],
+                    full_path=item["full"],
                     side=f"Only in {dir1_label}",
                     reason=f"No matching file in '{dir2_label}'",
                 )
             )
-        elif it2 is not None:
+    for j, item in enumerate(e2):
+        if j not in used_2:
             scan.unmatched.append(
                 BatchUnmatched(
-                    rel_path=it2[0],
-                    full_path=it2[1],
+                    rel_path=item["rel"],
+                    full_path=item["full"],
                     side=f"Only in {dir2_label}",
                     reason=f"No matching file in '{dir1_label}'",
                 )
             )
+
+    scan.pairs.sort(key=lambda p: (p.rel_dir.lower(), p.base_name.lower()))
+    scan.unmatched.sort(key=lambda u: (u.rel_path.lower(), u.side.lower()))
     return scan
 
 

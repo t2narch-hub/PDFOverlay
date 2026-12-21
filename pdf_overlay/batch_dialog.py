@@ -252,7 +252,7 @@ class BatchOverlayDialog(QDialog):
         mode_grp.addButton(self.btn_mode_single)
         mode_grp.addButton(self.btn_mode_two)
         mode_qss = (
-            "QPushButton { font-size: 11px; padding: 4px 10px; border: 1px solid #cbd5e1; "
+            "QPushButton { font-size: 11px; padding: 4px 13px; border: 1px solid #cbd5e1; "
             "border-radius: 5px; background: #ffffff; color: #334155; font-weight: 500; }"
             "QPushButton:checked { background: #2563eb; border-color: #2563eb; color: #ffffff; font-weight: 700; }"
         )
@@ -343,16 +343,17 @@ class BatchOverlayDialog(QDialog):
         r_mr.addWidget(lbl_mr)
 
         self.cmb_match_rule = FluentComboBox()
-        self.cmb_match_rule.addItem("Smart Ignore Revision (e.g. _6, _R01, -RevA)", "smart_revision")
+        self.cmb_match_rule.addItem("Smart Ignore Revision (e.g. _-, _A, _6, _R01)", "smart_revision")
         self.cmb_match_rule.addItem("Cut Before Delimiter (e.g. _ or ' - ')", "delimiter")
         self.cmb_match_rule.addItem("First N Characters (Fixed Drawing No.)", "prefix_chars")
         self.cmb_match_rule.addItem("Exact Filename (100% Identical)", "exact")
         idx_mr = self.cmb_match_rule.findData(cfg.match_rule)
         self.cmb_match_rule.setCurrentIndex(idx_mr if idx_mr >= 0 else 0)
-        self.cmb_match_rule.setMinimumWidth(260)
+        self.cmb_match_rule.setMinimumWidth(295)
         self.cmb_match_rule.setToolTip(
             "Choose how filenames between Folder 1 & Folder 2 are paired:\n"
-            "• Smart Ignore Revision: strips trailing _5, _6, _R01, -RevA, [2], (Rev2), _C01 automatically.\n"
+            "• Smart Ignore Revision: strips trailing _-, _A, _B, _5, _6, _R01, -RevA, [2], (Rev2), _C01.\n"
+            "  If one folder has multiple revisions of the same sheet (e.g. _A and _B), auto-picks the newest revision.\n"
             "• Cut Before Delimiter: matches text before separator (e.g. '_' or ' - ').\n"
             "• First N Characters: matches fixed-length drawing numbers.\n"
             "• Exact Filename: requires identical filenames."
@@ -406,7 +407,7 @@ class BatchOverlayDialog(QDialog):
         # Checkboxes row
         r_opts = QHBoxLayout()
         r_opts.setSpacing(16)
-        self.chk_recursive = QCheckBox("Scan subfolders & preserve folder structure in output")
+        self.chk_recursive = QCheckBox("Scan subfolders && preserve folder structure in output")
         self.chk_recursive.setChecked(cfg.recursive)
         self.chk_recursive.toggled.connect(self._rescan)
         r_opts.addWidget(self.chk_recursive)
@@ -490,7 +491,7 @@ class BatchOverlayDialog(QDialog):
             self.cmb_dpi.addItem(f"{d} DPI", d)
         idx_d = self.cmb_dpi.findData(cfg.dpi)
         self.cmb_dpi.setCurrentIndex(idx_d if idx_d >= 0 else 1)
-        self.cmb_dpi.setFixedWidth(92)
+        self.cmb_dpi.setFixedWidth(108)
         exp_row.addWidget(self.cmb_dpi)
 
         self.cmb_blend = FluentComboBox()
@@ -498,7 +499,7 @@ class BatchOverlayDialog(QDialog):
         self.cmb_blend.addItem("Darken", "darken")
         idx_b = self.cmb_blend.findData(cfg.blend_mode)
         self.cmb_blend.setCurrentIndex(idx_b if idx_b >= 0 else 0)
-        self.cmb_blend.setFixedWidth(96)
+        self.cmb_blend.setFixedWidth(112)
         exp_row.addWidget(self.cmb_blend)
 
         self.chk_thin = QCheckBox("Enhance thin lines")
