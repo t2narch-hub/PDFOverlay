@@ -30,16 +30,20 @@
    - Đổi màu từng layer (`Recolor` hoặc giữ màu gốc `Orig`), độ mờ (`Opacity`), hòa trộn **Multiply / Darken**, làm rõ nét mảnh **Enhance thin lines**, xoay `90°`, lật ngang/dọc (`Flip H / Flip V`).
 
 2. **Batch Overlay hàng loạt (1.000+ cặp bản vẽ PDF — chạy nền đa nhân)**:
-   - Mở bằng nút **Batch Overlay** trên thanh công cụ (`Ctrl+Shift+B`).
-   - Hỗ trợ **2 chế độ ghép cặp**:
-     - **1 thư mục theo hậu tố tùy chỉnh**: mặc định `_A` / `_B` (ví dụ `A101_A.pdf` + `A101_B.pdf` → `A101_overlay.pdf`).
-     - **2 thư mục riêng (Smart Match)** với **4 quy tắc khớp tên (`Match Rule`)**:
-       - **Smart Ignore Revision (mặc định)**: tự động bóc bỏ đuôi revision kiểu Aconex / ACC / BIM360 / ISO 19650 (`_5`, `_6`, `_R01`, `-RevA`, `[2]`, `(Rev2)`, `_C01`...) kèm cơ chế chống ghép nhầm khi trùng khóa trong cùng thư mục. Ví dụ `DPA-AR-DWG-BA-1100-B1-001.pdf` tự khớp với `DPA-AR-DWG-BA-1100-B1-001_6.pdf`.
+   - Mở bằng nút **Batch Overlay** trên thanh công cụ (`Ctrl+Shift+B`), hỗ trợ **quét thư mục chạy nền + RAM cache** giúp đổi quy tắc khớp tức thì kể cả trên kho dự án 40.000+ file (Autodesk Desktop Connector / OneDrive).
+   - Hỗ trợ **3 chế độ ghép cặp**:
+     - **1 Folder (`_A / _B`)**: ghép theo hậu tố tùy chỉnh (mặc định `_A` / `_B`, ví dụ `A101_A.pdf` + `A101_B.pdf` → `A101_overlay.pdf`).
+     - **2 Folders (Smart Match)** với **4 quy tắc khớp tên (`Match Rule`)**:
+       - **Smart Recognize Revision (mặc định)**: tự nhận diện và xếp thứ tự hậu tố revision AEC / Aconex / ACC / BIM360 / ISO 19650 (`_-`, `_0.._99`, `_A.._Z`, `_R01`, `-RevA`, `[2]`, `(Rev2)`, `_C01`...), tự chọn bản mới nhất nếu 1 folder có nhiều revision và chống ghép nhầm.
        - **Cut Before Delimiter**: cắt lấy mã bản vẽ trước ký tự phân tách (ví dụ `_` hoặc ` - `).
        - **First N Characters**: khớp theo `N` ký tự đầu cố định của mã bản vẽ.
        - **Exact Filename**: khớp tên giống hệt 100%.
-     - Tùy chọn **Ignore subfolders** (khớp theo tên file kể cả khi 2 đợt phát hành có cấu trúc thư mục con khác nhau) và nút **`⇄ Swap`** đảo nhanh thứ tự Layer 1 (REF) ↔ Layer 2 (TOP).
-   - Hỗ trợ **PDF nhiều trang** (ghép từng trang vào 1 file đa trang dùng chung 2 OCG), tự động **Fit Page-to-Page**, chạy nền đa nhân CPU, có **Skip/Resume** khi chạy lại, hiển thị **Floating Progress Card** (thời gian đã chạy, ước lượng còn lại ETA, hủy nhanh), và tự xuất báo cáo **`batch_overlay_report.txt`** liệt kê file lẻ bỏ qua, cảnh báo lệch số trang và lỗi.
+       - Kèm tùy chọn **Ignore subfolder paths** (khớp xuyên thư mục con) và nút **`⇄ Swap`**.
+     - **Revision History (Auto Compare)**: quét **1 folder dự án tổng** (hoặc gộp thêm **Extra Folder** chứa các đợt cập nhật), tự gom chuỗi lịch sử revision của từng bản vẽ (ví dụ `_-`, `_A`, `_B`, `_C`, `_D`, `_E`) và tự xuất:
+       - **Latest 2 Revisions** (`filename_D_vs_E_overlay.pdf`, `filename3_B_vs_E_overlay.pdf`)
+       - **First vs Latest Revision** (`filename_-_vs_E_overlay.pdf`)
+       - Hoặc **Both** — xuất cùng lúc cả 2 bộ vào 2 thư mục con `01_Latest_2_Revs/` và `02_First_vs_Latest/`, tự lọc trùng cùng revision ở nhiều folder `CN` khác nhau (ưu tiên bản mới hơn).
+   - Hỗ trợ **PDF nhiều trang** (ghép từng trang vào 1 file đa trang dùng chung 2 OCG), tự động **Fit Page-to-Page**, chạy nền đa nhân CPU, có **Skip/Resume**, hiển thị **Floating Progress Card** (Elapsed, ETA, Cancel), và tự xuất báo cáo **`batch_overlay_report.txt`**.
 
 3. **Quy đổi tỉ lệ (`Drawing Scale 1:N`) & Bắt điểm Vector (OSNAP)**:
    - Chọn 1 bản vẽ làm **Reference Sheet (`REF`)**; tự quy đổi tỉ lệ giữa `1:10` – `1:1000`, hỗ trợ `Fine %` và xoay `∠ (°)`.
@@ -75,16 +79,20 @@ A standalone portable Windows desktop application (`.exe`) for **architectural, 
    - Per-layer tinting (`Recolor`) or preserve original colors (`Orig`), opacity, **Multiply / Darken** blending, **Enhance thin lines**, `90°` rotation, and horizontal/vertical flip (`Flip H / Flip V`).
 
 2. **Multi-Core Batch Overlay (1,000+ PDF Drawing Pairs)**:
-   - Launch from the **Batch Overlay** toolbar button (`Ctrl+Shift+B`).
-   - Supports **2 pairing modes**:
-     - **Single Folder with Custom Suffixes**: default `_A` / `_B` (e.g., `A101_A.pdf` + `A101_B.pdf` → `A101_overlay.pdf`).
-     - **Two Separate Folders (Smart Match)** with **4 configurable `Match Rules`**:
-       - **Smart Ignore Revision (Default)**: automatically strips trailing AEC/Aconex/ACC/ISO 19650 revision tokens (`_5`, `_6`, `_R01`, `-RevA`, `[2]`, `(Rev2)`, `_C01`) with built-in same-folder collision protection. For example, `DPA-AR-DWG-BA-1100-B1-001.pdf` pairs cleanly with `DPA-AR-DWG-BA-1100-B1-001_6.pdf`.
+   - Launch from the **Batch Overlay** toolbar button (`Ctrl+Shift+B`), featuring **non-blocking background scanning + RAM caching** for instant re-matching across 40,000+ file project trees (Autodesk Desktop Connector / OneDrive).
+   - Supports **3 pairing modes**:
+     - **1 Folder (`_A / _B`)**: pairs files by custom suffixes (default `_A` / `_B`, e.g., `A101_A.pdf` + `A101_B.pdf` → `A101_overlay.pdf`).
+     - **2 Folders (Smart Match)** with **4 configurable `Match Rules`**:
+       - **Smart Recognize Revision (Default)**: detects and naturally orders AEC/Aconex/ACC/ISO 19650 revisions (`_-`, `_0.._99`, `_A.._Z`, `_R01`, `-RevA`, `[2]`, `(Rev2)`, `_C01`), auto-selecting the newest revision when duplicates exist with same-folder distinct-sheet protection.
        - **Cut Before Delimiter**: extracts the drawing number before a custom delimiter (e.g., `_` or ` - `).
        - **First N Characters**: matches fixed-length drawing numbers.
        - **Exact Filename**: strict 100% identical filename match.
-     - Optional **Ignore subfolders** matching (handles differing subfolder layouts between transmittals) and one-click **`⇄ Swap`** to flip Layer 1 (REF) ↔ Layer 2 (TOP).
-   - Supports **multi-page PDFs** (paired page-by-page into 1 multi-page PDF with 2 shared OCGs), auto **Fit Page-to-Page**, background multi-core `ProcessPoolExecutor`, default **Skip / Resume** (with optional Overwrite), live **Floating Progress Card** with Elapsed / ETA / Cancel, and automatic **`batch_overlay_report.txt`** logging unmatched files, page-count warnings, and errors.
+       - Includes **Ignore subfolder paths** and one-click **`⇄ Swap`**.
+     - **Revision History (Auto Compare)**: scans **1 project root folder** (or combines a **Baseline + Extra Updates folder**), builds each drawing's revision timeline (`_- → _A → _B → ... → _E`), deduplicates repeated copies across CN folders (keeping newer folder/mtime), and automatically exports:
+       - **Latest 2 Revisions** (`filename_D_vs_E_overlay.pdf`, `filename3_B_vs_E_overlay.pdf`)
+       - **First vs Latest Revision** (`filename_-_vs_E_overlay.pdf`)
+       - Or **Both** in a single run into `01_Latest_2_Revs/` and `02_First_vs_Latest/`.
+   - Supports **multi-page PDFs** (paired page-by-page into 1 multi-page PDF with 2 shared OCGs), auto **Fit Page-to-Page**, background multi-core `ProcessPoolExecutor`, default **Skip / Resume**, live **Floating Progress Card** (Elapsed / ETA / Cancel), and automatic **`batch_overlay_report.txt`**.
 
 3. **Drawing Scale Normalization (`1:N`) & Vector OSNAP Alignment**:
    - Designate any sheet as the **Reference Sheet (`REF`)**; normalize mismatched scales (`1:10` – `1:1000`), `Fine %` scaling, and rotation.

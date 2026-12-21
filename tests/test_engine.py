@@ -936,6 +936,116 @@ def test_batch_smart_match_rules() -> None:
         dlg.close()
 
 
+def test_batch_revision_history_mode() -> None:
+    from PySide6.QtWidgets import QApplication
+    from pdf_overlay.batch_dialog import BatchOverlayDialog
+    from pdf_overlay.batch_engine import BatchConfig, extract_revision_info, scan_batch_pairs
+
+    # Verify natural revision ordering: Orig < - < 0 < 6 < A < B < E
+    _, l_orig, r_orig = extract_revision_info("filename1")
+    _, l_dash, r_dash = extract_revision_info("filename1_-")
+    _, l_0, r_0 = extract_revision_info("filename1_0")
+    _, l_6, r_6 = extract_revision_info("filename1_6")
+    _, l_a, r_a = extract_revision_info("filename1_a")
+    _, l_e, r_e = extract_revision_info("filename1_E")
+    assert (l_orig, l_dash, l_0, l_6, l_a, l_e) == ("Orig", "-", "0", "6", "A", "E")
+    assert r_orig < r_dash < r_0 < r_6 < r_a < r_e
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proj_root = os.path.join(tmp, "ProjectRoot")
+        baseline = os.path.join(proj_root, "00_Baseline")
+        cn48 = os.path.join(proj_root, "CN-048")
+        cn66 = os.path.join(proj_root, "CN-066")
+        out_dir = os.path.join(tmp, "HistoryOut")
+        for d in (baseline, cn48, cn66):
+            os.makedirs(d, exist_ok=True)
+
+        # Baseline (_-)
+        for fn in ("filename1_-.pdf", "filename2_-.pdf", "filename3_-.pdf", "tworev_-.pdf", "solo_-.pdf"):
+            _create_multipage_cad_pdf(os.path.join(baseline, fn), [(210, 297)])
+
+        # CN-048 updates (including older duplicate filename1_A)
+        for fn in (
+            "filename1_A.pdf", "filename1_B.pdf", "filename1_C.pdf",
+            "filename2_A.pdf", "filename2_B.pdf",
+            "filename3_A.pdf", "filename3_B.pdf",
+            "tworev_A.pdf",
+        ):
+            _create_multipage_cad_pdf(os.path.join(cn48, fn), [(210, 297)])
+
+        # CN-066 newer updates (duplicate filename1_A here should beat CN-048 copy!)
+        for fn in (
+            "filename1_A.pdf", "filename1_D.pdf", "filename1_E.pdf",
+            "filename2_C.pdf", "filename2_D.pdf",
+            "filename3_E.pdf",  # skipped C & D!
+        ):
+            _create_multipage_cad_pdf(os.path.join(cn66, fn), [(210, 297)])
+
+        # 1) Single root folder — Both mode (01_Latest_2_Revs + 02_First_vs_Latest)
+        cfg_both = BatchConfig(
+            mode="revision_history",
+            input_dir_1=proj_root,
+            output_dir=out_dir,
+            history_compare_mode="both",
+        )
+        scan_both = scan_batch_pairs(cfg_both)
+        # 4 drawings with >=2 revs x 2 comparisons = 8 pairs
+        assert len(scan_both.pairs) == 8, f"Expected 8 pairs, got {[(p.rel_dir, p.base_name) for p in scan_both.pairs]}"
+
+        pair_map = {(p.rel_dir, os.path.basename(p.output_path)): p for p in scan_both.pairs}
+        # filename1: D vs E and - vs E
+        assert ("01_Latest_2_Revs", "filename1_D_vs_E_overlay.pdf") in pair_map
+        assert ("02_First_vs_Latest", "filename1_-_vs_E_overlay.pdf") in pair_map
+        p_f1 = pair_map[("01_Latest_2_Revs", "filename1_D_vs_E_overlay.pdf")]
+        assert p_f1.layer1_name == "filename1_D" and p_f1.layer2_name == "filename1_E"
+        # filename2: C vs D and - vs D
+        assert ("01_Latest_2_Revs", "filename2_C_vs_D_overlay.pdf") in pair_map
+        assert ("02_First_vs_Latest", "filename2_-_vs_D_overlay.pdf") in pair_map
+        # filename3 (skipped C/D): B vs E and - vs E
+        assert ("01_Latest_2_Revs", "filename3_B_vs_E_overlay.pdf") in pair_map
+        assert ("02_First_vs_Latest", "filename3_-_vs_E_overlay.pdf") in pair_map
+        # tworev (only 2 revs): present in BOTH folders cleanly
+        assert ("01_Latest_2_Revs", "tworev_-_vs_A_overlay.pdf") in pair_map
+        assert ("02_First_vs_Latest", "tworev_-_vs_A_overlay.pdf") in pair_map
+
+        # Unmatched should contain solo_- (Single rev) + CN-048 duplicate filename1_A (kept CN-066)
+        unm_reasons = [(u.rel_path, u.side, u.reason) for u in scan_both.unmatched]
+        assert len(scan_both.unmatched) == 2, f"Expected 2 unmatched (solo + duplicate), got {unm_reasons}"
+        assert any("solo_-.pdf" in r[0] and "Single rev" in r[1] for r in unm_reasons)
+        assert any("CN-048" in r[0] and "CN-066" in r[2] for r in unm_reasons)
+
+        # 2) Separate 2 folders combined in Revision History mode (Baseline + Updates folder)
+        upd_root = os.path.join(tmp, "UpdatesOnly")
+        os.makedirs(upd_root, exist_ok=True)
+        _create_multipage_cad_pdf(os.path.join(upd_root, "filename1_E.pdf"), [(210, 297)])
+        cfg_two_hist = BatchConfig(
+            mode="revision_history",
+            input_dir_1=baseline,
+            input_dir_2=upd_root,
+            output_dir=out_dir,
+            history_compare_mode="first_vs_latest",
+        )
+        scan_two_hist = scan_batch_pairs(cfg_two_hist)
+        assert len(scan_two_hist.pairs) == 1
+        assert os.path.basename(scan_two_hist.pairs[0].output_path) == "filename1_-_vs_E_overlay.pdf"
+
+        # 3) Headless GUI smoke test for Revision History mode & RAM cache
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dlg = BatchOverlayDialog(initial_config=cfg_both)
+        assert dlg.btn_mode_history.isChecked()
+        assert dlg.history_cmp_row_widget.isVisibleTo(dlg)
+        assert not dlg.chk_ignore_subfolders.isVisibleTo(dlg)
+        assert dlg.tbl_matched.rowCount() == 8
+        assert len(dlg._dir_cache) == 1
+
+        # Switch Compare Mode to latest_two -> instant RAM re-match yields 4 pairs!
+        dlg.cmb_history_cmp.setCurrentIndex(dlg.cmb_history_cmp.findData("latest_two"))
+        app.processEvents()
+        assert dlg.tbl_matched.rowCount() == 4
+        dlg.close()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
     test_ortho_projection_and_snap_priority()
@@ -943,4 +1053,5 @@ if __name__ == "__main__":
     test_floating_progress_card_and_icon_assets()
     test_batch_overlay_engine_and_dialog()
     test_batch_smart_match_rules()
+    test_batch_revision_history_mode()
     test_gui_smoke()

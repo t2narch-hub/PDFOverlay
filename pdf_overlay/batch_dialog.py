@@ -34,6 +34,7 @@ from .batch_engine import (
     BatchConfig,
     BatchJobResult,
     BatchScanResult,
+    collect_pdfs,
     recommended_worker_count,
     run_single_pair_job,
     scan_batch_pairs,
@@ -207,12 +208,58 @@ class BatchOverlayWorker(QThread):
         })
 
 
+class _DirScanWorker(QThread):
+    """Non-blocking background directory scanner for large 40,000+ file project trees / ACC drives."""
+
+    progress = Signal(int, str)  # (seq, status_message)
+    finished_scan = Signal(int, dict)  # (seq, {(abs_dir, recursive, abs_out): [(rel, full), ...]})
+
+    def __init__(
+        self,
+        seq: int,
+        targets: List[Tuple[str, str, bool, str]],  # [(label, root_dir, recursive, out_dir), ...]
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.seq = seq
+        self.targets = targets
+        self._cancel_flag = False
+
+    def request_cancel(self) -> None:
+        self._cancel_flag = True
+
+    def run(self) -> None:
+        results: Dict[Tuple[str, bool, str], List[Tuple[str, str]]] = {}
+        for label, root_dir, recursive, out_dir in self.targets:
+            if self._cancel_flag:
+                return
+            abs_dir = os.path.abspath(root_dir)
+            abs_out = os.path.abspath(out_dir) if out_dir else ""
+            cache_k = (os.path.normcase(abs_dir), bool(recursive), os.path.normcase(abs_out))
+            self.progress.emit(self.seq, f"⏳ Scanning {label}...")
+            pdfs = collect_pdfs(
+                root_dir=root_dir,
+                recursive=recursive,
+                exclude_dir=abs_out,
+                progress_cb=lambda cnt, lbl=label: self.progress.emit(
+                    self.seq, f"⏳ Scanning {lbl}... ({cnt:,} PDFs found)"
+                ),
+                cancel_check=lambda: self._cancel_flag,
+            )
+            if self._cancel_flag:
+                return
+            results[cache_k] = pdfs
+        self.finished_scan.emit(self.seq, results)
+
+
 class BatchOverlayDialog(QDialog):
     """
     Configuration & live preview dialog for Batch Overlay (1,000+ PDF pairs).
-    Supports 1-folder suffix pairing (_A/_B) and 2-folder same-name pairing,
-    Swap layer order, default Red/Blue overlay colors, Vector/Raster OCG export,
-    Skip/Resume vs Overwrite, and Matched/Unmatched preview before running in background.
+    Supports:
+    - Mode 1: 1 Folder (Suffix _A / _B)
+    - Mode 2: 2 Folders (Smart Match)
+    - Mode 3: Revision History (Auto Compare: Latest 2 Revs / First vs Latest / Both)
+    Includes RAM-cached background directory scanning for 40,000+ file ACC/cloud trees.
     """
 
     MAX_PREVIEW_ROWS: int = 500
@@ -221,7 +268,7 @@ class BatchOverlayDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Batch Overlay — Overlay PDF Pairs in Bulk")
         self.setModal(True)
-        self.resize(840, 660)
+        self.resize(900, 680)
 
         cfg = initial_config or BatchConfig()
         self._mode: str = cfg.mode
@@ -231,6 +278,10 @@ class BatchOverlayDialog(QDialog):
         self._keep_orig1: bool = cfg.keep_original_color1
         self._keep_orig2: bool = cfg.keep_original_color2
         self._scan: BatchScanResult = BatchScanResult()
+        self._dir_cache: Dict[Tuple[str, bool, str], List[Tuple[str, str]]] = {}
+        self._scan_worker: Optional[_DirScanWorker] = None
+        self._scan_seq: int = 0
+        self._is_scanning: bool = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -238,32 +289,42 @@ class BatchOverlayDialog(QDialog):
 
         # --- Section 1: Pairing Mode & Folders ---
         hdr1 = QHBoxLayout()
+        hdr1.setSpacing(6)
         lbl_s1 = QLabel("<b>1. Input Mode &amp; Folders</b>")
         lbl_s1.setStyleSheet("font-size: 12px; color: #0f172a;")
         hdr1.addWidget(lbl_s1)
         hdr1.addStretch()
 
-        self.btn_mode_single = QPushButton("1 Folder (Suffix _A / _B)")
+        self.btn_mode_single = QPushButton("1 Folder (_A / _B)")
         self.btn_mode_single.setCheckable(True)
-        self.btn_mode_two = QPushButton("2 Separate Folders (Smart Match)")
+        self.btn_mode_two = QPushButton("2 Folders (Smart Match)")
         self.btn_mode_two.setCheckable(True)
+        self.btn_mode_history = QPushButton("Revision History (Auto)")
+        self.btn_mode_history.setCheckable(True)
         mode_grp = QButtonGroup(self)
         mode_grp.setExclusive(True)
         mode_grp.addButton(self.btn_mode_single)
         mode_grp.addButton(self.btn_mode_two)
+        mode_grp.addButton(self.btn_mode_history)
+        # Keep identical font-weight (600) in unchecked & checked states so button width NEVER clips on toggle!
         mode_qss = (
-            "QPushButton { font-size: 11px; padding: 4px 13px; border: 1px solid #cbd5e1; "
-            "border-radius: 5px; background: #ffffff; color: #334155; font-weight: 500; }"
-            "QPushButton:checked { background: #2563eb; border-color: #2563eb; color: #ffffff; font-weight: 700; }"
+            "QPushButton { font-size: 11px; font-weight: 600; padding: 4px 14px; "
+            "border: 1px solid #cbd5e1; border-radius: 5px; background: #ffffff; color: #334155; }"
+            "QPushButton:hover { background: #f1f5f9; border-color: #94a3b8; }"
+            "QPushButton:checked { background: #2563eb; border-color: #2563eb; color: #ffffff; }"
         )
-        self.btn_mode_single.setStyleSheet(mode_qss)
-        self.btn_mode_two.setStyleSheet(mode_qss)
+        for btn in (self.btn_mode_single, self.btn_mode_two, self.btn_mode_history):
+            btn.setStyleSheet(mode_qss)
+            btn.setFixedHeight(26)
         self.btn_mode_single.setChecked(self._mode == "single_folder")
         self.btn_mode_two.setChecked(self._mode == "two_folders")
+        self.btn_mode_history.setChecked(self._mode == "revision_history")
         self.btn_mode_single.clicked.connect(lambda: self._set_mode("single_folder"))
         self.btn_mode_two.clicked.connect(lambda: self._set_mode("two_folders"))
+        self.btn_mode_history.clicked.connect(lambda: self._set_mode("revision_history"))
         hdr1.addWidget(self.btn_mode_single)
         hdr1.addWidget(self.btn_mode_two)
+        hdr1.addWidget(self.btn_mode_history)
         root.addLayout(hdr1)
 
         in_card = QFrame()
@@ -275,15 +336,15 @@ class BatchOverlayDialog(QDialog):
         in_lay.setContentsMargins(10, 8, 10, 8)
         in_lay.setSpacing(6)
 
-        # Row: Input Folder 1 (+ Suffixes for single-folder mode)
+        # Row: Input Folder 1
         r_dir1 = QHBoxLayout()
         r_dir1.setSpacing(6)
         self.lbl_dir1 = QLabel("Input Folder:")
-        self.lbl_dir1.setFixedWidth(96)
+        self.lbl_dir1.setFixedWidth(98)
         r_dir1.addWidget(self.lbl_dir1)
         self.edit_dir1 = QLineEdit(cfg.input_dir_1)
         self.edit_dir1.setPlaceholderText("Select folder containing PDF drawings...")
-        self.edit_dir1.editingFinished.connect(self._rescan)
+        self.edit_dir1.editingFinished.connect(lambda: self._rescan(force_disk=False))
         r_dir1.addWidget(self.edit_dir1, 1)
         btn_b1 = QPushButton("Browse...")
         btn_b1.clicked.connect(lambda: self._browse_dir(self.edit_dir1, "Select Input Folder 1"))
@@ -297,7 +358,7 @@ class BatchOverlayDialog(QDialog):
         r_suf.setContentsMargins(0, 0, 0, 0)
         r_suf.setSpacing(6)
         lbl_suf = QLabel("Suffixes:")
-        lbl_suf.setFixedWidth(96)
+        lbl_suf.setFixedWidth(98)
         r_suf.addWidget(lbl_suf)
         r_suf.addWidget(QLabel("Side A:"))
         self.edit_suf_a = QLineEdit(cfg.suffix_a)
@@ -314,49 +375,77 @@ class BatchOverlayDialog(QDialog):
         r_suf.addWidget(lbl_hint, 1)
         in_lay.addWidget(self.suffix_row_widget)
 
-        # Mode 2 second folder row
+        # Mode 2 & Mode 3 second folder row (required for Mode 2, optional extra folder for Mode 3)
         self.dir2_row_widget = QWidget()
         self.dir2_row_widget.setStyleSheet("background: transparent;")
         r_dir2 = QHBoxLayout(self.dir2_row_widget)
         r_dir2.setContentsMargins(0, 0, 0, 0)
         r_dir2.setSpacing(6)
-        lbl_d2 = QLabel("Folder 2:")
-        lbl_d2.setFixedWidth(96)
-        r_dir2.addWidget(lbl_d2)
+        self.lbl_dir2 = QLabel("Folder 2:")
+        self.lbl_dir2.setFixedWidth(98)
+        r_dir2.addWidget(self.lbl_dir2)
         self.edit_dir2 = QLineEdit(cfg.input_dir_2)
         self.edit_dir2.setPlaceholderText("Select second folder with matching PDF drawings...")
-        self.edit_dir2.editingFinished.connect(self._rescan)
+        self.edit_dir2.editingFinished.connect(lambda: self._rescan(force_disk=False))
         r_dir2.addWidget(self.edit_dir2, 1)
+        self.btn_clear_dir2 = QPushButton("Clear")
+        self.btn_clear_dir2.setFixedWidth(52)
+        self.btn_clear_dir2.setToolTip("Clear optional 2nd folder (scan single project root only)")
+        self.btn_clear_dir2.clicked.connect(self._clear_dir2)
+        r_dir2.addWidget(self.btn_clear_dir2)
         btn_b2 = QPushButton("Browse...")
-        btn_b2.clicked.connect(lambda: self._browse_dir(self.edit_dir2, "Select Input Folder 2"))
+        btn_b2.clicked.connect(lambda: self._browse_dir(self.edit_dir2, "Select Folder 2"))
         r_dir2.addWidget(btn_b2)
         in_lay.addWidget(self.dir2_row_widget)
 
-        # Mode 2 Match Rule row (Smart Ignore Revision / Delimiter / First N Chars / Exact + Ignore Subfolders)
+        # Mode 3 Compare Mode row (Latest 2 Revs / First vs Latest / Both)
+        self.history_cmp_row_widget = QWidget()
+        self.history_cmp_row_widget.setStyleSheet("background: transparent;")
+        r_hc = QHBoxLayout(self.history_cmp_row_widget)
+        r_hc.setContentsMargins(0, 0, 0, 0)
+        r_hc.setSpacing(6)
+        lbl_hc = QLabel("Compare:")
+        lbl_hc.setFixedWidth(98)
+        r_hc.addWidget(lbl_hc)
+        self.cmb_history_cmp = FluentComboBox()
+        self.cmb_history_cmp.addItem("Both: Latest 2 Revs + First vs Latest (2 subfolders)", "both")
+        self.cmb_history_cmp.addItem("Latest 2 Revisions (Prev vs Latest, e.g. _D vs _E)", "latest_two")
+        self.cmb_history_cmp.addItem("First vs Latest Revision (Cumulative, e.g. _- vs _E)", "first_vs_latest")
+        idx_hc = self.cmb_history_cmp.findData(cfg.history_compare_mode)
+        self.cmb_history_cmp.setCurrentIndex(idx_hc if idx_hc >= 0 else 0)
+        self.cmb_history_cmp.setMinimumWidth(340)
+        self.cmb_history_cmp.currentIndexChanged.connect(self._on_params_changed)
+        r_hc.addWidget(self.cmb_history_cmp)
+        lbl_hc_hint = QLabel("Groups all revs per drawing across subfolders & compares automatically")
+        lbl_hc_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        r_hc.addWidget(lbl_hc_hint, 1)
+        in_lay.addWidget(self.history_cmp_row_widget)
+
+        # Mode 2 & Mode 3 Match Rule row (Smart Recognize Revision / Delimiter / First N Chars / Exact + Ignore Subfolder Paths)
         self.match_rule_row_widget = QWidget()
         self.match_rule_row_widget.setStyleSheet("background: transparent;")
         r_mr = QHBoxLayout(self.match_rule_row_widget)
         r_mr.setContentsMargins(0, 0, 0, 0)
         r_mr.setSpacing(6)
         lbl_mr = QLabel("Match Rule:")
-        lbl_mr.setFixedWidth(96)
+        lbl_mr.setFixedWidth(98)
         r_mr.addWidget(lbl_mr)
 
         self.cmb_match_rule = FluentComboBox()
-        self.cmb_match_rule.addItem("Smart Ignore Revision (e.g. _-, _A, _6, _R01)", "smart_revision")
+        self.cmb_match_rule.addItem("Smart Recognize Revision (e.g. _-, _A, _6, _R01)", "smart_revision")
         self.cmb_match_rule.addItem("Cut Before Delimiter (e.g. _ or ' - ')", "delimiter")
         self.cmb_match_rule.addItem("First N Characters (Fixed Drawing No.)", "prefix_chars")
         self.cmb_match_rule.addItem("Exact Filename (100% Identical)", "exact")
         idx_mr = self.cmb_match_rule.findData(cfg.match_rule)
         self.cmb_match_rule.setCurrentIndex(idx_mr if idx_mr >= 0 else 0)
-        self.cmb_match_rule.setMinimumWidth(295)
+        self.cmb_match_rule.setMinimumWidth(315)
         self.cmb_match_rule.setToolTip(
-            "Choose how filenames between Folder 1 & Folder 2 are paired:\n"
-            "• Smart Ignore Revision: strips trailing _-, _A, _B, _5, _6, _R01, -RevA, [2], (Rev2), _C01.\n"
-            "  If one folder has multiple revisions of the same sheet (e.g. _A and _B), auto-picks the newest revision.\n"
-            "• Cut Before Delimiter: matches text before separator (e.g. '_' or ' - ').\n"
+            "Choose how drawing numbers & revisions are recognized:\n"
+            "• Smart Recognize Revision: detects AEC revisions (_-, _A, _B, _5, _6, _R01, -RevA, [2], (Rev2), _C01)\n"
+            "  and ranks them in natural order (_- < _0.._99 < _A.._Z).\n"
+            "• Cut Before Delimiter: extracts drawing number before separator (e.g. '_' or ' - ').\n"
             "• First N Characters: matches fixed-length drawing numbers.\n"
-            "• Exact Filename: requires identical filenames."
+            "• Exact Filename: requires identical filenames (2-folder mode)."
         )
         self.cmb_match_rule.currentIndexChanged.connect(self._on_match_rule_changed)
         r_mr.addWidget(self.cmb_match_rule)
@@ -365,7 +454,7 @@ class BatchOverlayDialog(QDialog):
         self.edit_match_delim = QLineEdit(cfg.match_delimiter)
         self.edit_match_delim.setFixedWidth(64)
         self.edit_match_delim.setToolTip("Characters where the drawing number ends (e.g. '_' or ' - ')")
-        self.edit_match_delim.textChanged.connect(self._rescan)
+        self.edit_match_delim.textChanged.connect(self._on_params_changed)
         r_mr.addWidget(self.lbl_match_delim)
         r_mr.addWidget(self.edit_match_delim)
 
@@ -375,16 +464,16 @@ class BatchOverlayDialog(QDialog):
         self.spn_match_prefix.setValue(int(cfg.match_prefix_len))
         self.spn_match_prefix.setFixedWidth(62)
         self.spn_match_prefix.setToolTip("Number of leading characters to match (e.g. 25 for DPA-AR-DWG-BA-1100-B1-001)")
-        self.spn_match_prefix.valueChanged.connect(self._rescan)
+        self.spn_match_prefix.valueChanged.connect(self._on_params_changed)
         r_mr.addWidget(self.lbl_match_prefix)
         r_mr.addWidget(self.spn_match_prefix)
 
-        self.chk_ignore_subfolders = QCheckBox("Ignore subfolders")
+        self.chk_ignore_subfolders = QCheckBox("Ignore subfolder paths")
         self.chk_ignore_subfolders.setChecked(cfg.ignore_subfolders)
         self.chk_ignore_subfolders.setToolTip(
-            "Match files by filename key even if Folder 1 and Folder 2 have different subfolder layouts"
+            "Match files by filename across different subfolder structures (keep 'Scan subfolders' checked to search inside subfolders)"
         )
-        self.chk_ignore_subfolders.toggled.connect(self._rescan)
+        self.chk_ignore_subfolders.toggled.connect(self._on_params_changed)
         r_mr.addWidget(self.chk_ignore_subfolders)
         r_mr.addStretch()
         in_lay.addWidget(self.match_rule_row_widget)
@@ -393,11 +482,11 @@ class BatchOverlayDialog(QDialog):
         r_out = QHBoxLayout()
         r_out.setSpacing(6)
         lbl_out = QLabel("Output Folder:")
-        lbl_out.setFixedWidth(96)
+        lbl_out.setFixedWidth(98)
         r_out.addWidget(lbl_out)
         self.edit_out = QLineEdit(cfg.output_dir)
         self.edit_out.setPlaceholderText("Where to auto-save <filename>_overlay.pdf & batch_overlay_report.txt...")
-        self.edit_out.editingFinished.connect(self._rescan)
+        self.edit_out.editingFinished.connect(lambda: self._rescan(force_disk=False))
         r_out.addWidget(self.edit_out, 1)
         btn_bout = QPushButton("Browse...")
         btn_bout.clicked.connect(lambda: self._browse_dir(self.edit_out, "Select Output Folder"))
@@ -409,7 +498,7 @@ class BatchOverlayDialog(QDialog):
         r_opts.setSpacing(16)
         self.chk_recursive = QCheckBox("Scan subfolders && preserve folder structure in output")
         self.chk_recursive.setChecked(cfg.recursive)
-        self.chk_recursive.toggled.connect(self._rescan)
+        self.chk_recursive.toggled.connect(lambda _c: self._rescan(force_disk=False))
         r_opts.addWidget(self.chk_recursive)
 
         self.chk_overwrite = QCheckBox("Overwrite existing _overlay.pdf (unchecked = Skip / Resume)")
@@ -518,10 +607,11 @@ class BatchOverlayDialog(QDialog):
         self.lbl_scan_summary.setStyleSheet("font-size: 11px; color: #475569;")
         scan_hdr.addWidget(self.lbl_scan_summary, 1)
 
-        btn_rescan = QPushButton("↻ Rescan")
-        btn_rescan.setFixedHeight(24)
-        btn_rescan.clicked.connect(self._rescan)
-        scan_hdr.addWidget(btn_rescan)
+        self.btn_rescan = QPushButton("↻ Rescan")
+        self.btn_rescan.setFixedHeight(24)
+        self.btn_rescan.setToolTip("Re-scan folders from disk (clears cached file list)")
+        self.btn_rescan.clicked.connect(lambda: self._rescan(force_disk=True))
+        scan_hdr.addWidget(self.btn_rescan)
         root.addLayout(scan_hdr)
 
         self.tabs = QTabWidget()
@@ -562,7 +652,6 @@ class BatchOverlayDialog(QDialog):
 
         self._set_mode(self._mode)
         self._sync_export_controls()
-        self._rescan()
 
     def _style_table(self, tbl: QTableWidget) -> None:
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -654,15 +743,41 @@ class BatchOverlayDialog(QDialog):
     def _set_mode(self, mode: str) -> None:
         self._mode = mode
         is_single = (mode == "single_folder")
+        is_two = (mode == "two_folders")
+        is_hist = (mode == "revision_history")
+
         self.btn_mode_single.setChecked(is_single)
-        self.btn_mode_two.setChecked(not is_single)
+        self.btn_mode_two.setChecked(is_two)
+        self.btn_mode_history.setChecked(is_hist)
+
         self.suffix_row_widget.setVisible(is_single)
-        self.dir2_row_widget.setVisible(not is_single)
-        self.match_rule_row_widget.setVisible(not is_single)
-        self.lbl_dir1.setText("Input Folder:" if is_single else "Folder 1:")
+        self.dir2_row_widget.setVisible(is_two or is_hist)
+        self.btn_clear_dir2.setVisible(is_hist)
+        self.history_cmp_row_widget.setVisible(is_hist)
+        self.match_rule_row_widget.setVisible(is_two or is_hist)
+        self.chk_ignore_subfolders.setVisible(is_two)
+
+        if is_single:
+            self.lbl_dir1.setText("Input Folder:")
+            self.edit_dir1.setPlaceholderText("Select folder containing PDF drawings...")
+        elif is_two:
+            self.lbl_dir1.setText("Folder 1:")
+            self.edit_dir1.setPlaceholderText("Select first folder (e.g. older transmittal)...")
+            self.lbl_dir2.setText("Folder 2:")
+            self.edit_dir2.setPlaceholderText("Select second folder with matching PDF drawings...")
+        else:
+            self.lbl_dir1.setText("Project Folder:")
+            self.edit_dir1.setPlaceholderText("Select project root folder (or baseline folder)...")
+            self.lbl_dir2.setText("Extra Folder:")
+            self.edit_dir2.setPlaceholderText("Optional: 2nd folder with update revisions (leave empty for 1 root folder)...")
+
         self._sync_match_rule_controls()
         self._update_layer_labels()
-        self._rescan()
+        self._rescan(force_disk=False)
+
+    def _clear_dir2(self) -> None:
+        self.edit_dir2.setText("")
+        self._rescan(force_disk=False)
 
     def _sync_match_rule_controls(self) -> None:
         rule = str(self.cmb_match_rule.currentData() or "smart_revision")
@@ -675,7 +790,7 @@ class BatchOverlayDialog(QDialog):
 
     def _on_match_rule_changed(self) -> None:
         self._sync_match_rule_controls()
-        self._rescan()
+        self._rescan(force_disk=False)
 
     def _sync_export_controls(self) -> None:
         self.cmb_dpi.setEnabled(self.rad_raster.isChecked())
@@ -685,10 +800,9 @@ class BatchOverlayDialog(QDialog):
         chosen = QFileDialog.getExistingDirectory(self, title, start_dir)
         if chosen:
             target_edit.setText(chosen)
-            # Auto-suggest output folder if still empty
             if target_edit is self.edit_dir1 and not self.edit_out.text().strip():
                 self.edit_out.setText(os.path.join(chosen, "Overlay_Output"))
-            self._rescan()
+            self._rescan(force_disk=False)
 
     def _pick_color(self, side: int) -> None:
         cur = self._color1 if side == 1 else self._color2
@@ -734,11 +848,11 @@ class BatchOverlayDialog(QDialog):
         self.edit_ocg1.blockSignals(False)
         self.edit_ocg2.blockSignals(False)
         self._update_layer_labels()
-        self._rescan()
+        self._rescan(force_disk=False)
 
     def _on_params_changed(self) -> None:
         self._update_layer_labels()
-        self._rescan()
+        self._rescan(force_disk=False)
 
     def _update_layer_labels(self) -> None:
         if self._mode == "single_folder":
@@ -749,6 +863,15 @@ class BatchOverlayDialog(QDialog):
             self.lbl_l2_src.setText(f"Layer 2 (Top — suffix '{s2}')")
             self.edit_ocg1.setPlaceholderText(f"Auto (filename ending with {s1})")
             self.edit_ocg2.setPlaceholderText(f"Auto (filename ending with {s2})")
+        elif self._mode == "revision_history":
+            if self._swapped:
+                self.lbl_l1_src.setText("Layer 1 (Bottom — Newer Rev: Latest)")
+                self.lbl_l2_src.setText("Layer 2 (Top — Older Rev: Prev / First)")
+            else:
+                self.lbl_l1_src.setText("Layer 1 (Bottom — Older Rev: Prev / First)")
+                self.lbl_l2_src.setText("Layer 2 (Top — Newer Rev: Latest)")
+            self.edit_ocg1.setPlaceholderText("Auto (filename + revision)")
+            self.edit_ocg2.setPlaceholderText("Auto (filename + revision)")
         else:
             d1 = os.path.basename(os.path.normpath(self.edit_dir1.text().strip())) if self.edit_dir1.text().strip() else "Folder 1"
             d2 = os.path.basename(os.path.normpath(self.edit_dir2.text().strip())) if self.edit_dir2.text().strip() else "Folder 2"
@@ -769,6 +892,7 @@ class BatchOverlayDialog(QDialog):
             match_delimiter=self.edit_match_delim.text() or "_",
             match_prefix_len=int(self.spn_match_prefix.value()),
             ignore_subfolders=self.chk_ignore_subfolders.isChecked(),
+            history_compare_mode=str(self.cmb_history_cmp.currentData() or "both"),
             output_dir=self.edit_out.text().strip(),
             recursive=self.chk_recursive.isChecked(),
             overwrite=self.chk_overwrite.isChecked(),
@@ -785,10 +909,93 @@ class BatchOverlayDialog(QDialog):
             enhance_thin_lines=self.chk_thin.isChecked(),
         )
 
-    def _rescan(self) -> None:
+    def _cache_key(self, root_dir: str, recursive: bool, out_dir: str) -> Tuple[str, bool, str]:
+        abs_dir = os.path.normcase(os.path.abspath(root_dir))
+        abs_out = os.path.normcase(os.path.abspath(out_dir)) if out_dir else ""
+        return (abs_dir, bool(recursive), abs_out)
+
+    def _cancel_scan_worker(self) -> None:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.request_cancel()
+            self._scan_worker.wait(1500)
+        self._scan_worker = None
+        self._is_scanning = False
+
+    def _rescan(self, force_disk: bool = False) -> None:
         self._update_layer_labels()
         cfg = self.build_config()
-        self._scan = scan_batch_pairs(cfg)
+        if force_disk:
+            self._dir_cache.clear()
+
+        # Determine which input directories need disk collection
+        targets: List[Tuple[str, str, bool, str]] = []
+        if cfg.input_dir_1 and os.path.isdir(cfg.input_dir_1):
+            k1 = self._cache_key(cfg.input_dir_1, cfg.recursive, cfg.output_dir)
+            if k1 not in self._dir_cache:
+                lbl1 = "Project Folder" if cfg.mode == "revision_history" else "Folder 1"
+                targets.append((lbl1, cfg.input_dir_1, cfg.recursive, cfg.output_dir))
+        if cfg.mode in ("two_folders", "revision_history") and cfg.input_dir_2 and os.path.isdir(cfg.input_dir_2):
+            k2 = self._cache_key(cfg.input_dir_2, cfg.recursive, cfg.output_dir)
+            if k2 not in self._dir_cache and all(
+                os.path.normcase(os.path.abspath(t[1])) != os.path.normcase(os.path.abspath(cfg.input_dir_2))
+                for t in targets
+            ):
+                targets.append(("Folder 2", cfg.input_dir_2, cfg.recursive, cfg.output_dir))
+
+        if not targets:
+            # Everything already in RAM cache -> re-pair instantly (< 0.1s even on 40,000 files)!
+            self._run_match_from_cache(cfg)
+            return
+
+        # In headless offscreen tests run synchronously so callers get immediate results;
+        # on live desktop run in a non-blocking background QThread so 40,000-file ACC scans never freeze UI!
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            for _lbl, root_dir, recursive, out_dir in targets:
+                k = self._cache_key(root_dir, recursive, out_dir)
+                self._dir_cache[k] = collect_pdfs(root_dir, recursive, exclude_dir=out_dir)
+            self._run_match_from_cache(cfg)
+            return
+
+        self._cancel_scan_worker()
+        self._scan_seq += 1
+        seq = self._scan_seq
+        self._is_scanning = True
+        self.btn_start.setEnabled(False)
+        self.lbl_scan_summary.setStyleSheet("font-size: 11px; color: #2563eb; font-weight: 600;")
+        self.lbl_scan_summary.setText("⏳ Scanning folders in background...")
+
+        worker = _DirScanWorker(seq=seq, targets=targets, parent=self)
+        worker.progress.connect(self._on_dir_scan_progress)
+        worker.finished_scan.connect(self._on_dir_scan_finished)
+        self._scan_worker = worker
+        worker.start()
+
+    def _on_dir_scan_progress(self, seq: int, msg: str) -> None:
+        if seq != self._scan_seq:
+            return
+        self.lbl_scan_summary.setText(msg)
+
+    def _on_dir_scan_finished(self, seq: int, results: dict) -> None:
+        if seq != self._scan_seq:
+            return
+        self._dir_cache.update(results)
+        self._is_scanning = False
+        self._scan_worker = None
+        self._run_match_from_cache(self.build_config())
+
+    def _run_match_from_cache(self, cfg: BatchConfig) -> None:
+        p1: Optional[List[Tuple[str, str]]] = None
+        p2: Optional[List[Tuple[str, str]]] = None
+        if cfg.input_dir_1 and os.path.isdir(cfg.input_dir_1):
+            p1 = self._dir_cache.get(self._cache_key(cfg.input_dir_1, cfg.recursive, cfg.output_dir))
+        else:
+            p1 = []
+        if cfg.mode in ("two_folders", "revision_history"):
+            if cfg.input_dir_2 and os.path.isdir(cfg.input_dir_2):
+                p2 = self._dir_cache.get(self._cache_key(cfg.input_dir_2, cfg.recursive, cfg.output_dir))
+            else:
+                p2 = []
+        self._scan = scan_batch_pairs(cfg, prefetched_pdfs_1=p1, prefetched_pdfs_2=p2)
         self._refresh_table()
 
     def _refresh_table(self) -> None:
@@ -798,8 +1005,8 @@ class BatchOverlayDialog(QDialog):
         skip_cnt = sum(1 for p in pairs if p.output_exists and not overwrite)
         run_cnt = len(pairs) - skip_cnt
 
-        self.tabs.setTabText(0, f"Matched Pairs ({len(pairs)})")
-        self.tabs.setTabText(1, f"Unmatched — Skipped ({len(unmatched)})")
+        self.tabs.setTabText(0, f"Matched Pairs ({len(pairs):,})")
+        self.tabs.setTabText(1, f"Unmatched — Skipped ({len(unmatched):,})")
 
         # Populate Matched table (capped to MAX_PREVIEW_ROWS for instant UI even with 5,000+ pairs)
         shown_pairs = pairs[: self.MAX_PREVIEW_ROWS]
@@ -822,7 +1029,7 @@ class BatchOverlayDialog(QDialog):
             self.tbl_matched.setItem(row, 3, st_item)
 
         if extra > 0:
-            note = QTableWidgetItem(f"... and {extra} more matched pair(s) (all {len(pairs)} will be processed)")
+            note = QTableWidgetItem(f"... and {extra:,} more matched pair(s) (all {len(pairs):,} will be processed)")
             note.setForeground(QColor("#64748b"))
             self.tbl_matched.setItem(len(shown_pairs), 0, note)
 
@@ -835,28 +1042,52 @@ class BatchOverlayDialog(QDialog):
             self.tbl_unmatched.setItem(row, 1, QTableWidgetItem(u.side))
             self.tbl_unmatched.setItem(row, 2, QTableWidgetItem(u.reason))
         if extra_u > 0:
-            note_u = QTableWidgetItem(f"... and {extra_u} more unmatched file(s) (all logged to batch_overlay_report.txt)")
+            note_u = QTableWidgetItem(f"... and {extra_u:,} more unmatched file(s) (all logged to batch_overlay_report.txt)")
             note_u.setForeground(QColor("#64748b"))
             self.tbl_unmatched.setItem(len(shown_unm), 0, note_u)
 
         workers = recommended_worker_count(max(1, run_cnt))
-        self.lbl_scan_summary.setText(
-            f"Found {len(pairs)} matched pair(s) ({run_cnt} to process, {skip_cnt} skip) · {len(unmatched)} unmatched"
-        )
+        if (
+            self._mode == "two_folders"
+            and len(pairs) == 0
+            and len(unmatched) > 0
+            and not self.chk_ignore_subfolders.isChecked()
+        ):
+            self.lbl_scan_summary.setStyleSheet("font-size: 11px; color: #b45309; font-weight: 600;")
+            self.lbl_scan_summary.setText(
+                f"Found 0 matched pairs · {len(unmatched):,} unmatched — Different subfolder layouts? Try checking 'Ignore subfolder paths'!"
+            )
+        else:
+            self.lbl_scan_summary.setStyleSheet("font-size: 11px; color: #475569;")
+            self.lbl_scan_summary.setText(
+                f"Found {len(pairs):,} matched pair(s) ({run_cnt:,} to process, {skip_cnt:,} skip) · {len(unmatched):,} unmatched"
+            )
+
         self.lbl_workers.setText(
             f"Auto Multi-Core: {workers} worker process(es) · Runs in background with Floating Progress Card"
         )
         has_out = bool(self.edit_out.text().strip())
-        self.btn_start.setEnabled(len(pairs) > 0 and has_out)
+        self.btn_start.setEnabled(not self._is_scanning and len(pairs) > 0 and has_out)
         self.btn_start.setText(
-            f"▶ Start Batch Overlay ({len(pairs)} pairs)" if pairs else "▶ Start Batch Overlay"
+            f"▶ Start Batch Overlay ({len(pairs):,} pairs)" if pairs else "▶ Start Batch Overlay"
         )
 
     def _on_start_clicked(self) -> None:
-        self._rescan()
+        if self._is_scanning:
+            return
+        # Re-evaluate from RAM cache (instant) so output_exists flags are fresh without re-walking disk
+        self._run_match_from_cache(self.build_config())
         if not self._scan.pairs or not self.edit_out.text().strip():
             return
         self.accept()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_scan_worker()
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._cancel_scan_worker()
+        super().reject()
 
     def get_config_and_scan(self) -> Tuple[BatchConfig, BatchScanResult]:
         return (self.build_config(), self._scan)
