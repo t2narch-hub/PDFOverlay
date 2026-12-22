@@ -694,12 +694,15 @@ class MainWindow(QMainWindow):
         self.layer_panel.layer_repick.connect(self._on_layer_repick)
         self.layer_panel.layer_set_ref.connect(self._on_layer_set_ref)
         self.layer_panel.layer_fit_sheet.connect(self._on_layer_fit_sheet)
+        self.layer_panel.layer_reset_clip.connect(self._on_layer_reset_clip)
         self.layer_panel.fit_all_checked_requested.connect(self.fit_all_checked_layers_to_ref)
         self.layer_panel.layer_reordered.connect(self._on_layer_reordered)
 
         self.canvas.status_message.connect(self.set_status)
         self.canvas.layer_transformed.connect(self._on_canvas_layer_transformed)
         self.canvas.layer_live_moved.connect(self._on_canvas_layer_live_moved)
+        self.canvas.layer_clip_committed.connect(self._on_layer_clip_committed)
+        self.canvas.clip_layer_selected.connect(self._on_layer_selected)
         self.canvas.dimensions_changed.connect(self._on_dimensions_changed)
         self.canvas.dim_added.connect(self._on_dim_added)
         self.canvas.dim_edited.connect(self._on_dim_edited)
@@ -793,6 +796,7 @@ class MainWindow(QMainWindow):
         self.canvas.active_layer_id = tab.active_layer_id
         self.canvas.selected_dim_id = tab.selected_dim_id
         self.canvas.selected_note_id = tab.selected_note_id
+        self.canvas.selected_clip_layer_id = None
         self.canvas.blend_mode = tab.blend_mode
         self.canvas.enhance_thin_lines = tab.enhance_thin_lines
         self.canvas.zoom = tab.zoom
@@ -1357,6 +1361,20 @@ class MainWindow(QMainWindow):
         self.btn_flip_v.setToolTip("Flip active layer Vertically (Mirror Top ↕ Bottom)")
         self.btn_flip_v.clicked.connect(self.toggle_active_layer_flip_v)
         tb.addWidget(self.btn_flip_v)
+
+        tb.addSeparator()
+        add_tool(
+            "crop_rect",
+            "Crop Rect (K)",
+            "K",
+            "Crop Rectangle / XCLIP (K): Drag a rectangle on the active layer to KEEP only inside (non-destructively hides titleblock/borders outside)",
+        )
+        add_tool(
+            "crop_poly",
+            "Crop Poly (G)",
+            "G",
+            "Crop Polygon / XCLIP (G): Click polygon corners on the active layer to KEEP inside (Shift=Ortho, Right-Click / Double-Click / Enter to close)",
+        )
 
         tb.addSeparator()
         add_tool("dim_distance", "Dim (D)", "D", "Distance Dimension (D): Click P1 → P2 (Shift=Ortho) → Offset")
@@ -2245,6 +2263,31 @@ class MainWindow(QMainWindow):
     def _on_canvas_layer_live_moved(self, layer_id: str) -> None:
         self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
 
+    def _on_layer_clip_committed(self, layer_id: str, old_snap: dict, new_snap: dict) -> None:
+        self._push_undo(("clip", layer_id, old_snap, new_snap))
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+        self.canvas.update()
+        self._mark_modified(True)
+
+    def _on_layer_reset_clip(self, layer_id: str) -> None:
+        layer = self._find_layer(layer_id)
+        if layer is None or not layer.has_clip():
+            return
+        if layer.locked:
+            self.set_status(f"Layer '{layer.layer_name}' is LOCKED — unlock it in the sidebar before resetting XCLIP.")
+            return
+        old_snap = layer.clip_snapshot()
+        layer.clip_polygon = []
+        layer.clip_is_rect = False
+        new_snap = layer.clip_snapshot()
+        if self.canvas.selected_clip_layer_id == layer_id:
+            self.canvas.selected_clip_layer_id = None
+        self._push_undo(("clip", layer_id, old_snap, new_snap))
+        self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+        self.canvas.update()
+        self._mark_modified(True)
+        self.set_status(f"Reset XCLIP on '{layer.layer_name}' (restored full sheet).")
+
     def _on_dim_added(self, dim_dict: dict) -> None:
         self._push_undo(("dim_add", dim_dict))
 
@@ -2289,6 +2332,8 @@ class MainWindow(QMainWindow):
             self.canvas.delete_selected_dimension()
         elif self.canvas.selected_note_id:
             self.canvas.delete_selected_note()
+        elif self.canvas.selected_clip_layer_id:
+            self.canvas.delete_selected_clip()
 
     def _replace_dim_from_dict(self, dim_id: str, state_dict: dict) -> None:
         restored = DimensionItem.from_dict(state_dict)
@@ -2315,6 +2360,18 @@ class MainWindow(QMainWindow):
                 self.canvas.update()
                 self._mark_modified(True)
                 self.set_status(f"Undid transform on '{layer.layer_name}'.")
+        elif kind == "clip":
+            _, layer_id, old_snap, _new_snap = item
+            layer = self._find_layer(layer_id)
+            if layer is not None:
+                layer.restore_clip(old_snap)
+                if not layer.has_clip() and self.canvas.selected_clip_layer_id == layer_id:
+                    self.canvas.selected_clip_layer_id = None
+                self._redo_stack.append(item)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+                self.canvas.update()
+                self._mark_modified(True)
+                self.set_status(f"Undid XCLIP on '{layer.layer_name}'.")
         elif kind == "dim_add":
             _, dim_dict = item
             dim_id = dim_dict["id"]
@@ -2377,6 +2434,18 @@ class MainWindow(QMainWindow):
                 self.canvas.update()
                 self._mark_modified(True)
                 self.set_status(f"Redid transform on '{layer.layer_name}'.")
+        elif kind == "clip":
+            _, layer_id, _old_snap, new_snap = item
+            layer = self._find_layer(layer_id)
+            if layer is not None:
+                layer.restore_clip(new_snap)
+                if not layer.has_clip() and self.canvas.selected_clip_layer_id == layer_id:
+                    self.canvas.selected_clip_layer_id = None
+                self._undo_stack.append(item)
+                self.layer_panel.sync_values(self.layers, self.active_layer_id, self._layer_dim_counts())
+                self.canvas.update()
+                self._mark_modified(True)
+                self.set_status(f"Redid XCLIP on '{layer.layer_name}'.")
         elif kind == "dim_add":
             _, dim_dict = item
             restored = DimensionItem.from_dict(dim_dict)
@@ -2823,6 +2892,7 @@ class MainWindow(QMainWindow):
         self.canvas.active_layer_id = None
         self.canvas.selected_dim_id = None
         self.canvas.selected_note_id = None
+        self.canvas.selected_clip_layer_id = None
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._update_undo_actions()

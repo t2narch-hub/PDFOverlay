@@ -59,6 +59,7 @@ class LayerCardWidget(QFrame):
     repick_requested = Signal(str)
     set_ref_requested = Signal(str)
     fit_sheet_requested = Signal(str)
+    reset_clip_requested = Signal(str)
     move_order_requested = Signal(str, int)  # (layer_id, delta -1 or +1)
 
     def __init__(
@@ -322,6 +323,44 @@ class LayerCardWidget(QFrame):
         r3.addStretch()
         root.addLayout(r3)
 
+        # --- Row 3b (XCLIP Badge): Shown only when layer has an active non-destructive crop boundary ---
+        self.clip_sub_wrap = QWidget()
+        self.clip_sub_wrap.setStyleSheet("background: transparent;")
+        clip_outer = QHBoxLayout(self.clip_sub_wrap)
+        clip_outer.setContentsMargins(14, 1, 0, 0)
+        clip_outer.setSpacing(0)
+
+        self.clip_sub_frame = QFrame()
+        self.clip_sub_frame.setObjectName("ClipSubLayer")
+        self.clip_sub_frame.setStyleSheet(
+            "#ClipSubLayer { background: #ecfeff; border: 1px solid #a5f3fc; "
+            "border-left: 3px solid #0891b2; border-radius: 5px; }"
+        )
+        clip_row = QHBoxLayout(self.clip_sub_frame)
+        clip_row.setContentsMargins(6, 2, 5, 2)
+        clip_row.setSpacing(5)
+
+        self.lbl_clip_sub = QLabel()
+        self.lbl_clip_sub.setStyleSheet("font-size: 11px; font-weight: 600; color: #0e7490; background: transparent;")
+        clip_row.addWidget(self.lbl_clip_sub, 1)
+
+        self.btn_reset_clip = QPushButton("Reset Clip")
+        self.btn_reset_clip.setFixedHeight(20)
+        self.btn_reset_clip.setToolTip(
+            "Remove XCLIP crop boundary and restore the full sheet for this layer (Undoable with Ctrl+Z)"
+        )
+        self.btn_reset_clip.setStyleSheet(
+            "QPushButton { font-size: 10px; font-weight: 600; padding: 0 7px; "
+            "background: #ffffff; color: #0e7490; border: 1px solid #67e8f9; border-radius: 4px; }"
+            "QPushButton:hover { background: #fee2e2; color: #b91c1c; border-color: #f87171; }"
+            "QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }"
+        )
+        self.btn_reset_clip.clicked.connect(lambda: self.reset_clip_requested.emit(self.layer.id))
+        clip_row.addWidget(self.btn_reset_clip)
+
+        clip_outer.addWidget(self.clip_sub_frame, 1)
+        root.addWidget(self.clip_sub_wrap)
+
         # --- Row 4 (Child Sub-Layer): Dimensions attached to this PDF layer (shown only when dim_count > 0) ---
         self.dim_sub_wrap = QWidget()
         self.dim_sub_wrap.setStyleSheet("background: transparent;")
@@ -377,8 +416,23 @@ class LayerCardWidget(QFrame):
         sub_outer.addWidget(self.dim_sub_frame, 1)
         root.addWidget(self.dim_sub_wrap)
 
+        self._update_clip_badge()
         self._update_dim_sub_layer()
         self._apply_lock_state()
+
+    def _update_clip_badge(self) -> None:
+        clipped = self.layer.has_clip()
+        self.clip_sub_wrap.setVisible(clipped)
+        if not clipped:
+            return
+        if self.layer.clip_is_rect:
+            self.lbl_clip_sub.setText("✂ XCLIP Active (Rect)")
+        else:
+            self.lbl_clip_sub.setText(f"✂ XCLIP Active ({len(self.layer.clip_polygon)} pts)")
+        self.lbl_clip_sub.setToolTip(
+            f"Non-destructive XCLIP active on '{self.layer.layer_name}'.\n"
+            "Click its dashed cyan border in Select (V) mode to drag corner grips or press Del to clear."
+        )
 
     def _update_dim_sub_layer(self) -> None:
         has_dims = self._dim_count > 0
@@ -403,6 +457,7 @@ class LayerCardWidget(QFrame):
         self.spn_dx.setEnabled(unlocked)
         self.spn_dy.setEnabled(unlocked)
         self.spn_rot.setEnabled(unlocked)
+        self.btn_reset_clip.setEnabled(unlocked)
         if self.btn_fit_card is not None:
             self.btn_fit_card.setEnabled(unlocked)
 
@@ -470,6 +525,7 @@ class LayerCardWidget(QFrame):
             if self.spn_op.value() != self.layer.opacity:
                 self.spn_op.setValue(self.layer.opacity)
             self._update_eff_label()
+            self._update_clip_badge()
             self._update_dim_sub_layer()
         finally:
             self._updating = False
@@ -567,6 +623,7 @@ class LayerPanel(QWidget):
     layer_repick = Signal(str)
     layer_set_ref = Signal(str)
     layer_fit_sheet = Signal(str)
+    layer_reset_clip = Signal(str)
     fit_all_checked_requested = Signal()
     layer_reordered = Signal(str, int)
 
@@ -600,7 +657,7 @@ class LayerPanel(QWidget):
         layout.addLayout(hdr_row)
 
         tip = QLabel(
-            "• Click a card to set the <b>Active Moving Layer</b> for Align / Move.\n"
+            "• Click a card to set the <b>Active Moving Layer</b> for Align / Move / XCLIP.\n"
             "• OSNAP snaps to both vector lines AND all <b>4 sheet corners</b>.\n"
             "• Dimensions snapped to a PDF layer appear as a child <b>↳ Dim</b> sub-layer and follow that layer."
         )
@@ -667,6 +724,7 @@ class LayerPanel(QWidget):
                 card.repick_requested.connect(self.layer_repick)
                 card.set_ref_requested.connect(self.layer_set_ref)
                 card.fit_sheet_requested.connect(self.layer_fit_sheet)
+                card.reset_clip_requested.connect(self.layer_reset_clip)
                 card.move_order_requested.connect(self.layer_reordered)
                 self.cards_layout.addWidget(card)
                 self._cards[layer.id] = card

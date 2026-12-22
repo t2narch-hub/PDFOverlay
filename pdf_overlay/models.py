@@ -60,6 +60,56 @@ class LayerModel:
     flip_v: bool = False  # mirror vertically (top <-> bottom)
     dx_mm: float = 0.0
     dy_mm: float = 0.0
+    # XCLIP non-destructive crop boundary in local PDF page coordinates [(px, py), ...] (empty = unclipped)
+    clip_polygon: List[Tuple[float, float]] = field(default_factory=list)
+    clip_is_rect: bool = False
+
+    def has_clip(self) -> bool:
+        return len(self.clip_polygon) >= 3
+
+    def point_in_clip_local(self, px: float, py: float, margin: float = 0.5) -> bool:
+        """Return True if layer has no clip OR (px, py) lies inside/on clip_polygon (ray-casting)."""
+        poly = self.clip_polygon
+        n = len(poly)
+        if n < 3:
+            return True
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        if px < min(xs) - margin or px > max(xs) + margin or py < min(ys) - margin or py > max(ys) + margin:
+            return False
+        # Edge proximity tolerance so points lying directly on clip border remain snappable
+        m2 = margin * margin
+        inside = False
+        j = n - 1
+        for i in range(n):
+            xi, yi = poly[i]
+            xj, yj = poly[j]
+            dx = xj - xi
+            dy = yj - yi
+            seg_len2 = dx * dx + dy * dy
+            if seg_len2 > 1e-12:
+                t = max(0.0, min(1.0, ((px - xi) * dx + (py - yi) * dy) / seg_len2))
+                cx = xi + t * dx
+                cy = yi + t * dy
+                if (px - cx) ** 2 + (py - cy) ** 2 <= m2:
+                    return True
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def clip_sheet_polygon(self, ref_drawing_scale: float) -> List[Tuple[float, float]]:
+        return [self.local_to_sheet(px, py, ref_drawing_scale) for px, py in self.clip_polygon]
+
+    def clip_snapshot(self) -> Dict[str, Any]:
+        return {
+            "clip_polygon": [(float(x), float(y)) for x, y in self.clip_polygon],
+            "clip_is_rect": bool(self.clip_is_rect),
+        }
+
+    def restore_clip(self, snap: Dict[str, Any]) -> None:
+        self.clip_polygon = [(float(p[0]), float(p[1])) for p in snap.get("clip_polygon", [])]
+        self.clip_is_rect = bool(snap.get("clip_is_rect", False))
 
     def effective_scale(self, ref_drawing_scale: float) -> float:
         """
@@ -150,10 +200,14 @@ class LayerModel:
             "flip_v": self.flip_v,
             "dx_mm": self.dx_mm,
             "dy_mm": self.dy_mm,
+            "clip_polygon": [[float(x), float(y)] for x, y in self.clip_polygon],
+            "clip_is_rect": bool(self.clip_is_rect),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "LayerModel":
+        raw_clip = data.get("clip_polygon", [])
+        clip_pts = [(float(p[0]), float(p[1])) for p in raw_clip if isinstance(p, (list, tuple)) and len(p) >= 2]
         return cls(
             id=str(data["id"]),
             file_path=str(data["file_path"]),
@@ -177,6 +231,8 @@ class LayerModel:
             flip_v=bool(data.get("flip_v", False)),
             dx_mm=float(data.get("dx_mm", 0.0)),
             dy_mm=float(data.get("dy_mm", 0.0)),
+            clip_polygon=clip_pts,
+            clip_is_rect=bool(data.get("clip_is_rect", False)),
         )
 
 

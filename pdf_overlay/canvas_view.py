@@ -108,6 +108,8 @@ class OverlayCanvasView(QWidget):
     text_edit_requested = Signal(str)  # note_id
     calibration_picked = Signal(float)  # measured distance in sheet PDF points
     tool_reset_requested = Signal()
+    layer_clip_committed = Signal(str, dict, dict)  # (layer_id, old_clip_snap, new_clip_snap)
+    clip_layer_selected = Signal(str)  # layer_id
 
     def __init__(self, doc_manager: PDFDocumentManager, parent=None) -> None:
         super().__init__(parent)
@@ -121,6 +123,7 @@ class OverlayCanvasView(QWidget):
         self.active_layer_id: Optional[str] = None
         self.selected_dim_id: Optional[str] = None
         self.selected_note_id: Optional[str] = None
+        self.selected_clip_layer_id: Optional[str] = None
 
         # Rendering settings
         self.preview_dpi: int = 200
@@ -174,6 +177,14 @@ class OverlayCanvasView(QWidget):
         self._dim_drag_orig_points: List[Tuple[float, float]] = []
         self._dragging_note: bool = False
         self._note_drag_orig_xy: Tuple[float, float] = (0.0, 0.0)
+
+        # XCLIP (Layer Crop) interaction tracking
+        self._crop_rect_start_sheet: Optional[Tuple[float, float]] = None
+        self._crop_rect_cur_sheet: Optional[Tuple[float, float]] = None
+        self._crop_poly_pts: List[Tuple[float, float]] = []
+        self._dragging_clip_layer_id: Optional[str] = None
+        self._dragging_clip_vertex_idx: int = -1
+        self._dragging_clip_orig_snap: Optional[Dict[str, Any]] = None
 
         self._cursor_sheet: Tuple[float, float] = (0.0, 0.0)
         self._current_snap: Optional[SnapResult] = None
@@ -258,15 +269,27 @@ class OverlayCanvasView(QWidget):
         self.selected_dim_id = dim_id
         if dim_id is not None:
             self.selected_note_id = None
+            self.selected_clip_layer_id = None
         if changed:
             self.dim_selection_changed.emit(self.get_selected_dim())
             self.update()
 
     def _set_selected_note(self, note_id: Optional[str]) -> None:
         self.selected_note_id = note_id
-        if note_id is not None and self.selected_dim_id is not None:
-            self.selected_dim_id = None
-            self.dim_selection_changed.emit(None)
+        if note_id is not None:
+            self.selected_clip_layer_id = None
+            if self.selected_dim_id is not None:
+                self.selected_dim_id = None
+                self.dim_selection_changed.emit(None)
+        self.update()
+
+    def _set_selected_clip(self, layer_id: Optional[str]) -> None:
+        self.selected_clip_layer_id = layer_id
+        if layer_id is not None:
+            self.selected_note_id = None
+            if self.selected_dim_id is not None:
+                self.selected_dim_id = None
+                self.dim_selection_changed.emit(None)
         self.update()
 
     def _compute_text_note_rect(self, note: TextNoteItem) -> QRectF:
@@ -394,6 +417,8 @@ class OverlayCanvasView(QWidget):
 
     def remove_layer_image(self, layer_id: str) -> None:
         self._layer_images.pop(layer_id, None)
+        if self.selected_clip_layer_id == layer_id:
+            self.selected_clip_layer_id = None
         self.update()
 
     # --- Camera controls ---
@@ -426,6 +451,12 @@ class OverlayCanvasView(QWidget):
         self._dim_drag_mode = ""
         self._dim_drag_started = False
         self._dim_drag_before_state = None
+        self._crop_rect_start_sheet = None
+        self._crop_rect_cur_sheet = None
+        self._crop_poly_pts.clear()
+        self._dragging_clip_layer_id = None
+        self._dragging_clip_vertex_idx = -1
+        self._dragging_clip_orig_snap = None
         self._current_snap = None
         if tool_name == "pan":
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -443,6 +474,12 @@ class OverlayCanvasView(QWidget):
         self._dim_drag_mode = ""
         self._dim_drag_started = False
         self._dim_drag_before_state = None
+        self._crop_rect_start_sheet = None
+        self._crop_rect_cur_sheet = None
+        self._crop_poly_pts.clear()
+        self._dragging_clip_layer_id = None
+        self._dragging_clip_vertex_idx = -1
+        self._dragging_clip_orig_snap = None
         self.update()
 
     def _get_tool_instruction(self) -> str:
@@ -479,6 +516,10 @@ class OverlayCanvasView(QWidget):
             if step == 3:
                 return f"[2-Point Align ({opt_str})] Step 3/4: Click Target Point 1 on reference layer"
             return f"[2-Point Align ({opt_str})] Step 4/4: Click Target Point 2 on reference layer"
+        if self.tool == "crop_rect":
+            return f"[Crop Rect (XCLIP)] Drag rectangle to KEEP on '{aname}'{lock_warn} • Esc to cancel"
+        if self.tool == "crop_poly":
+            return f"[Crop Poly (XCLIP)] Click boundary vertices on '{aname}' (Shift=Ortho){lock_warn} • Right-Click / Double-Click / Enter to close"
         if self.tool == "dim_distance":
             if not self._dim_points:
                 return "[Distance Dim] Click 1st point (OSNAP active) • Esc to cancel"
@@ -506,7 +547,7 @@ class OverlayCanvasView(QWidget):
             return None
         if self.tool == "dim_distance" and self._dim_placing_offset:
             return None
-        if self.tool == "pan" and self._dim_drag_mode != "vertex":
+        if self.tool == "pan" and self._dim_drag_mode != "vertex" and not self._dragging_clip_layer_id:
             return None
 
         radius_sheet_pt = 14.0 / max(0.05, self.zoom)
@@ -562,13 +603,15 @@ class OverlayCanvasView(QWidget):
         else:
             pt = self._cursor_sheet
 
-        if (
-            modifiers & Qt.KeyboardModifier.ShiftModifier
-            and self.tool in ("dim_distance", "dim_perimeter", "dim_area", "calibrate_scale")
-            and self._dim_points
-            and not self._dim_placing_offset
-        ):
-            pt = _apply_ortho(self._dim_points[-1], pt)
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            if (
+                self.tool in ("dim_distance", "dim_perimeter", "dim_area", "calibrate_scale")
+                and self._dim_points
+                and not self._dim_placing_offset
+            ):
+                pt = _apply_ortho(self._dim_points[-1], pt)
+            elif self.tool == "crop_poly" and self._crop_poly_pts:
+                pt = _apply_ortho(self._crop_poly_pts[-1], pt)
         return pt
 
     # --- Measurement Hit-testing & Handles ---
@@ -651,6 +694,122 @@ class OverlayCanvasView(QWidget):
                         return (dim.id, "select")
         return (None, "")
 
+    def _hit_test_selected_clip_handle(self, screen_pos: QPointF) -> int:
+        """Return vertex index of selected XCLIP boundary within 9px screen radius, or -1."""
+        if not self.selected_clip_layer_id:
+            return -1
+        layer = self.layers_by_id().get(self.selected_clip_layer_id)
+        if layer is None or not layer.visible or not layer.has_clip():
+            return -1
+        ref_scale = self.get_ref_scale()
+        for idx, (vx, vy) in enumerate(layer.clip_sheet_polygon(ref_scale)):
+            sp = self.sheet_to_screen(vx, vy)
+            if math.hypot(screen_pos.x() - sp.x(), screen_pos.y() - sp.y()) <= 9.0:
+                return idx
+        return -1
+
+    def _hit_test_clip_edge(self, screen_pos: QPointF) -> Optional[str]:
+        """Return layer_id if screen_pos is within 7px of any visible clipped layer's boundary edge."""
+        ref_scale = self.get_ref_scale()
+        tol_px = 7.0
+        for layer in reversed(self.layers):
+            if not layer.visible or not layer.has_clip():
+                continue
+            s_poly = layer.clip_sheet_polygon(ref_scale)
+            n = len(s_poly)
+            if n < 3:
+                continue
+            pts_scr = [self.sheet_to_screen(vx, vy) for vx, vy in s_poly]
+            for i in range(n):
+                a = pts_scr[i]
+                b = pts_scr[(i + 1) % n]
+                if _point_to_seg_dist(screen_pos.x(), screen_pos.y(), a.x(), a.y(), b.x(), b.y()) <= tol_px:
+                    return layer.id
+        return None
+
+    def _commit_crop_rect(self, p1_sheet: Tuple[float, float], p2_sheet: Tuple[float, float]) -> None:
+        active = self.get_active_layer()
+        if active is None:
+            return
+        if math.hypot(p2_sheet[0] - p1_sheet[0], p2_sheet[1] - p1_sheet[1]) < 4.0:
+            self._crop_rect_start_sheet = None
+            self._crop_rect_cur_sheet = None
+            self.update()
+            return
+        ref_scale = self.get_ref_scale()
+        rx0, rx1 = min(p1_sheet[0], p2_sheet[0]), max(p1_sheet[0], p2_sheet[0])
+        ry0, ry1 = min(p1_sheet[1], p2_sheet[1]), max(p1_sheet[1], p2_sheet[1])
+        sheet_corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
+        local_corners = [active.sheet_to_local(x, y, ref_scale) for x, y in sheet_corners]
+        old_snap = active.clip_snapshot()
+
+        if abs(active.rotation_deg % 90.0) < 1e-4:
+            lxs = [p[0] for p in local_corners]
+            lys = [p[1] for p in local_corners]
+            lx0 = max(0.0, min(active.page_width_pt, min(lxs)))
+            lx1 = max(0.0, min(active.page_width_pt, max(lxs)))
+            ly0 = max(0.0, min(active.page_height_pt, min(lys)))
+            ly1 = max(0.0, min(active.page_height_pt, max(lys)))
+            if (lx1 - lx0) < 2.0 or (ly1 - ly0) < 2.0:
+                self.status_message.emit("Crop region is outside the active layer or too small.")
+                self._crop_rect_start_sheet = None
+                self._crop_rect_cur_sheet = None
+                self.update()
+                return
+            active.clip_polygon = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)]
+            active.clip_is_rect = True
+        else:
+            active.clip_polygon = local_corners
+            active.clip_is_rect = False
+
+        self._crop_rect_start_sheet = None
+        self._crop_rect_cur_sheet = None
+        self._set_selected_clip(active.id)
+        self.layer_clip_committed.emit(active.id, old_snap, active.clip_snapshot())
+        self.status_message.emit(
+            f"Cropped '{active.layer_name}' (XCLIP). Drag corner grips to adjust, press Delete or 'Reset Clip' to restore."
+        )
+        self.set_tool("pan")
+        self.tool_reset_requested.emit()
+
+    def _finish_crop_poly(self) -> None:
+        active = self.get_active_layer()
+        if active is None or len(self._crop_poly_pts) < 3:
+            self._crop_poly_pts.clear()
+            self.update()
+            return
+        ref_scale = self.get_ref_scale()
+        old_snap = active.clip_snapshot()
+        local_pts = [active.sheet_to_local(x, y, ref_scale) for x, y in self._crop_poly_pts]
+        active.clip_polygon = local_pts
+        active.clip_is_rect = False
+        self._crop_poly_pts.clear()
+        self._set_selected_clip(active.id)
+        self.layer_clip_committed.emit(active.id, old_snap, active.clip_snapshot())
+        self.status_message.emit(
+            f"Polygon Cropped '{active.layer_name}' ({len(local_pts)} vertices). Drag grips to edit, press Delete or 'Reset Clip' to restore."
+        )
+        self.set_tool("pan")
+        self.tool_reset_requested.emit()
+
+    def delete_selected_clip(self) -> None:
+        if not self.selected_clip_layer_id:
+            return
+        layer = self.layers_by_id().get(self.selected_clip_layer_id)
+        if layer is None or not layer.has_clip():
+            self._set_selected_clip(None)
+            return
+        if layer.locked:
+            self.status_message.emit(f"Layer '{layer.layer_name}' is LOCKED — unlock it to reset XCLIP.")
+            return
+        old_snap = layer.clip_snapshot()
+        layer.clip_polygon = []
+        layer.clip_is_rect = False
+        self._set_selected_clip(None)
+        self.layer_clip_committed.emit(layer.id, old_snap, layer.clip_snapshot())
+        self.status_message.emit(f"Reset XCLIP crop on '{layer.layer_name}' (full sheet restored).")
+        self.update()
+
     # --- Mouse & Keyboard events ---
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -676,10 +835,12 @@ class OverlayCanvasView(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
-        # Right button finishes polyline/area dims or cancels current action
+        # Right button finishes polyline/area dims or crop polygon, or cancels current action
         if event.button() == Qt.MouseButton.RightButton:
             if self.tool in ("dim_perimeter", "dim_area") and len(self._dim_points) >= 2:
                 self._finish_multi_dim()
+            elif self.tool == "crop_poly" and len(self._crop_poly_pts) >= 3:
+                self._finish_crop_poly()
             else:
                 self.cancel_current_action()
             return
@@ -720,6 +881,20 @@ class OverlayCanvasView(QWidget):
                     self.setCursor(
                         Qt.CursorShape.CrossCursor if h_mode == "vertex" else Qt.CursorShape.SizeVerCursor
                     )
+                    return
+
+            # 1b. Check draggable vertex grips on currently selected XCLIP boundary
+            clip_v_idx = self._hit_test_selected_clip_handle(pos)
+            if clip_v_idx >= 0 and self.selected_clip_layer_id:
+                c_layer = self.layers_by_id().get(self.selected_clip_layer_id)
+                if c_layer is not None:
+                    if c_layer.locked:
+                        self.status_message.emit(f"Layer '{c_layer.layer_name}' is LOCKED. Unlock to edit crop.")
+                        return
+                    self._dragging_clip_layer_id = c_layer.id
+                    self._dragging_clip_vertex_idx = clip_v_idx
+                    self._dragging_clip_orig_snap = c_layer.clip_snapshot()
+                    self.setCursor(Qt.CursorShape.CrossCursor)
                     return
 
             # 2. Check clicking on a Quick Text note -> select & drag-move!
@@ -768,9 +943,22 @@ class OverlayCanvasView(QWidget):
                         )
                 return
 
+            # 3b. Check clicking on a visible layer's XCLIP boundary edge -> select for grip editing / Delete
+            hit_clip_id = self._hit_test_clip_edge(pos)
+            if hit_clip_id is not None:
+                self._set_selected_clip(hit_clip_id)
+                self.clip_layer_selected.emit(hit_clip_id)
+                c_layer = self.layers_by_id().get(hit_clip_id)
+                lname = c_layer.layer_name if c_layer else ""
+                self.status_message.emit(
+                    f"Selected XCLIP boundary ('{lname}') — Drag corner grips to reshape, or press Delete to restore full sheet."
+                )
+                return
+
             # 4. Empty canvas -> deselect and pan view
             self._set_selected_dim(None)
             self._set_selected_note(None)
+            self._set_selected_clip(None)
             self._panning = True
             self._drag_start_screen = pos
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -781,9 +969,32 @@ class OverlayCanvasView(QWidget):
             self.text_place_requested.emit(sx, sy)
             return
 
-        # Compute fresh snap and effective point for Align / Dim tools
+        # Compute fresh snap and effective point for Align / Dim / Crop tools
         self._current_snap = self._compute_snap(sx, sy)
         pt = self._effective_cursor_point(event.modifiers())
+
+        if self.tool == "crop_rect":
+            active = self.get_active_layer()
+            if active is None:
+                return
+            if active.locked:
+                self.status_message.emit(f"Layer '{active.layer_name}' is LOCKED. Unlock to crop.")
+                return
+            self._crop_rect_start_sheet = pt
+            self._crop_rect_cur_sheet = pt
+            self.update()
+            return
+
+        if self.tool == "crop_poly":
+            active = self.get_active_layer()
+            if active is None:
+                return
+            if active.locked:
+                self.status_message.emit(f"Layer '{active.layer_name}' is LOCKED. Unlock to crop.")
+                return
+            self._crop_poly_pts.append(pt)
+            self.update()
+            return
 
         if self.tool == "align_1pt":
             self._handle_align_1pt_click(pt)
@@ -804,6 +1015,9 @@ class OverlayCanvasView(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             if self.tool in ("dim_perimeter", "dim_area") and len(self._dim_points) >= 2:
                 self._finish_multi_dim()
+                return
+            if self.tool == "crop_poly" and len(self._crop_poly_pts) >= 3:
+                self._finish_crop_poly()
                 return
             if self.tool == "pan":
                 sx, sy = self.screen_to_sheet(event.position())
@@ -841,12 +1055,55 @@ class OverlayCanvasView(QWidget):
                 self.update()
             return
 
+        if self._dragging_clip_layer_id and self._dragging_clip_vertex_idx >= 0:
+            c_layer = self.layers_by_id().get(self._dragging_clip_layer_id)
+            if c_layer is not None and 0 <= self._dragging_clip_vertex_idx < len(c_layer.clip_polygon):
+                self._current_snap = self._compute_snap(sx, sy)
+                nx_pt, ny_pt = (
+                    (self._current_snap.sheet_x, self._current_snap.sheet_y)
+                    if self._current_snap is not None
+                    else (sx, sy)
+                )
+                ref_scale = self.get_ref_scale()
+                lx, ly = c_layer.sheet_to_local(nx_pt, ny_pt, ref_scale)
+                lx = max(0.0, min(c_layer.page_width_pt, lx))
+                ly = max(0.0, min(c_layer.page_height_pt, ly))
+                poly = list(c_layer.clip_polygon)
+                vi = self._dragging_clip_vertex_idx
+                if c_layer.clip_is_rect and len(poly) == 4:
+                    # Keep opposite corner fixed so rectangular XCLIP stays axis-aligned in local space
+                    poly[vi] = (lx, ly)
+                    if vi == 0:
+                        poly[1] = (poly[1][0], ly)
+                        poly[3] = (lx, poly[3][1])
+                    elif vi == 1:
+                        poly[0] = (poly[0][0], ly)
+                        poly[2] = (lx, poly[2][1])
+                    elif vi == 2:
+                        poly[3] = (poly[3][0], ly)
+                        poly[1] = (lx, poly[1][1])
+                    elif vi == 3:
+                        poly[2] = (poly[2][0], ly)
+                        poly[0] = (lx, poly[0][1])
+                else:
+                    poly[vi] = (lx, ly)
+                c_layer.clip_polygon = poly
+                self.update()
+            return
+
         if self._dragging_note:
             note = self.get_selected_note()
             if note is not None:
                 note.x_pt = self._note_drag_orig_xy[0] + (sx - self._dim_drag_start_sheet[0])
                 note.y_pt = self._note_drag_orig_xy[1] + (sy - self._dim_drag_start_sheet[1])
                 self.update()
+            return
+
+        # Live rubberband rectangle during Crop Rect drag
+        if self.tool == "crop_rect" and self._crop_rect_start_sheet is not None:
+            self._current_snap = self._compute_snap(sx, sy)
+            self._crop_rect_cur_sheet = self._effective_cursor_point(event.modifiers())
+            self.update()
             return
 
         # Editing a selected measurement: only perpendicular offset OR individual vertex handle (with 4px threshold)
@@ -881,10 +1138,10 @@ class OverlayCanvasView(QWidget):
                 self.update()
             return
 
-        # Hover cursor feedback over measurements & text notes in Select/Pan mode
+        # Hover cursor feedback over measurements, XCLIP handles/edges, & text notes in Select/Pan mode
         if self.tool == "pan":
             h_mode, _ = self._hit_test_selected_dim_handle(pos)
-            if h_mode == "vertex":
+            if h_mode == "vertex" or self._hit_test_selected_clip_handle(pos) >= 0:
                 self.setCursor(Qt.CursorShape.CrossCursor)
             elif h_mode == "offset":
                 self.setCursor(Qt.CursorShape.SizeVerCursor)
@@ -894,7 +1151,7 @@ class OverlayCanvasView(QWidget):
                 hit_id, hit_kind = self._hit_test_dimension(sx, sy)
                 if hit_id and hit_kind == "offset":
                     self.setCursor(Qt.CursorShape.SizeVerCursor)
-                elif hit_id:
+                elif hit_id or self._hit_test_clip_edge(pos) is not None:
                     self.setCursor(Qt.CursorShape.PointingHandCursor)
                 else:
                     self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -932,6 +1189,37 @@ class OverlayCanvasView(QWidget):
             self.setCursor(Qt.CursorShape.SizeAllCursor if self.tool == "drag_layer" else Qt.CursorShape.ArrowCursor)
             return
 
+        if self._dragging_clip_layer_id and event.button() == Qt.MouseButton.LeftButton:
+            cid = self._dragging_clip_layer_id
+            orig_snap = self._dragging_clip_orig_snap
+            self._dragging_clip_layer_id = None
+            self._dragging_clip_vertex_idx = -1
+            self._dragging_clip_orig_snap = None
+            self._current_snap = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            c_layer = self.layers_by_id().get(cid)
+            if c_layer is not None and orig_snap is not None:
+                if c_layer.clip_is_rect and len(c_layer.clip_polygon) == 4:
+                    xs = [p[0] for p in c_layer.clip_polygon]
+                    ys = [p[1] for p in c_layer.clip_polygon]
+                    c_layer.clip_polygon = [
+                        (min(xs), min(ys)),
+                        (max(xs), min(ys)),
+                        (max(xs), max(ys)),
+                        (min(xs), max(ys)),
+                    ]
+                new_snap = c_layer.clip_snapshot()
+                if new_snap != orig_snap:
+                    self.layer_clip_committed.emit(cid, orig_snap, new_snap)
+            self.update()
+            return
+
+        if self.tool == "crop_rect" and self._crop_rect_start_sheet is not None and event.button() == Qt.MouseButton.LeftButton:
+            p1 = self._crop_rect_start_sheet
+            p2 = self._crop_rect_cur_sheet if self._crop_rect_cur_sheet is not None else self._cursor_sheet
+            self._commit_crop_rect(p1, p2)
+            return
+
         if self._dragging_note and event.button() == Qt.MouseButton.LeftButton:
             self._dragging_note = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -958,10 +1246,12 @@ class OverlayCanvasView(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         if key == Qt.Key.Key_Escape:
-            if self._align_points or self._dim_points:
+            if self._align_points or self._dim_points or self._crop_poly_pts or self._crop_rect_start_sheet is not None:
                 self.cancel_current_action()
             elif self.selected_dim_id:
                 self._set_selected_dim(None)
+            elif self.selected_clip_layer_id:
+                self._set_selected_clip(None)
             else:
                 self.set_tool("pan")
                 self.tool_reset_requested.emit()
@@ -970,6 +1260,9 @@ class OverlayCanvasView(QWidget):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.tool in ("dim_perimeter", "dim_area") and len(self._dim_points) >= 2:
                 self._finish_multi_dim()
+                return
+            if self.tool == "crop_poly" and len(self._crop_poly_pts) >= 3:
+                self._finish_crop_poly()
                 return
             if self.tool == "dim_distance" and self._dim_placing_offset and len(self._dim_points) == 2:
                 self._commit_distance_dim(0.0)
@@ -981,6 +1274,9 @@ class OverlayCanvasView(QWidget):
                 return
             if self.selected_note_id:
                 self.delete_selected_note()
+                return
+            if self.selected_clip_layer_id:
+                self.delete_selected_clip()
                 return
 
         # Arrow key micro-nudging of active layer (blocked if locked)
@@ -1323,6 +1619,13 @@ class OverlayCanvasView(QWidget):
             if layer.flip_v:
                 painter.translate(0.0, layer.page_height_pt)
                 painter.scale(1.0, -1.0)
+            if layer.has_clip():
+                cpath = QPainterPath()
+                cpath.moveTo(layer.clip_polygon[0][0], layer.clip_polygon[0][1])
+                for cpx, cpy in layer.clip_polygon[1:]:
+                    cpath.lineTo(cpx, cpy)
+                cpath.closeSubpath()
+                painter.setClipPath(cpath, Qt.ClipOperation.IntersectClip)
             # Map rendered pixmap directly to exact PDF page rect to eliminate fractional pixel drift vs OSNAP
             painter.drawImage(QRectF(0.0, 0.0, layer.page_width_pt, layer.page_height_pt), qimg)
             painter.restore()
@@ -1335,7 +1638,25 @@ class OverlayCanvasView(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(0, 0, sw, sh))
 
-        # Active layer subtle dashed frame during Align / Move
+        # Subtle dashed XCLIP boundary frame for active or selected clipped layers (screen-only, never exported)
+        inv_z_clip = 1.0 / max(0.05, self.zoom)
+        for layer in self.layers:
+            if not layer.visible or not layer.has_clip():
+                continue
+            is_sel_clip = (layer.id == self.selected_clip_layer_id)
+            is_act_clip = (layer.id == self.active_layer_id)
+            if not (is_sel_clip or is_act_clip):
+                continue
+            s_poly = layer.clip_sheet_polygon(ref_scale)
+            if len(s_poly) >= 3:
+                qpoly = QPolygonF([QPointF(px, py) for px, py in s_poly])
+                c_col = QColor("#0284c7") if is_sel_clip else QColor(2, 132, 199, 150)
+                c_pen = QPen(c_col, (1.6 if is_sel_clip else 1.1) * inv_z_clip, Qt.PenStyle.DashLine)
+                painter.setPen(c_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolygon(qpoly)
+
+        # Active layer subtle dashed frame during Align / Move / Crop
         active = self.get_active_layer()
         if active is not None and active.visible and self.tool != "pan":
             painter.save()
@@ -1362,8 +1683,9 @@ class OverlayCanvasView(QWidget):
 
         painter.restore()
 
-        # Draw crisp screen-space handles for selected measurement
+        # Draw crisp screen-space handles for selected measurement & selected XCLIP boundary
         self._paint_selected_dim_handles(painter)
+        self._paint_selected_clip_handles(painter)
 
         # Draw crisp OSNAP marker
         self._paint_snap_marker(painter)
@@ -1623,9 +1945,46 @@ class OverlayCanvasView(QWidget):
                 ])
                 painter.drawPolygon(dia)
 
+    def _paint_selected_clip_handles(self, painter: QPainter) -> None:
+        if not self.selected_clip_layer_id:
+            return
+        layer = self.layers_by_id().get(self.selected_clip_layer_id)
+        if layer is None or not layer.visible or not layer.has_clip():
+            return
+        ref_scale = self.get_ref_scale()
+        s_poly = layer.clip_sheet_polygon(ref_scale)
+        painter.setPen(QPen(QColor("#0284c7"), 1.6))
+        painter.setBrush(QBrush(QColor("#ffffff")))
+        for vx, vy in s_poly:
+            sp = self.sheet_to_screen(vx, vy)
+            painter.drawRect(QRectF(sp.x() - 4.0, sp.y() - 4.0, 8.0, 8.0))
+
     def _paint_active_tool_overlay(self, painter: QPainter, ref_scale: float) -> None:
         inv_z = 1.0 / max(0.05, self.zoom)
         cur_pt = self._effective_cursor_point(QApplication.keyboardModifiers())
+
+        if self.tool == "crop_rect" and self._crop_rect_start_sheet is not None:
+            p1 = self._crop_rect_start_sheet
+            p2 = self._crop_rect_cur_sheet if self._crop_rect_cur_sheet is not None else cur_pt
+            rx0, rx1 = min(p1[0], p2[0]), max(p1[0], p2[0])
+            ry0, ry1 = min(p1[1], p2[1]), max(p1[1], p2[1])
+            painter.setPen(QPen(QColor("#0284c7"), 1.8 * inv_z, Qt.PenStyle.DashLine))
+            painter.setBrush(QBrush(QColor(14, 165, 233, 35)))
+            painter.drawRect(QRectF(rx0, ry0, rx1 - rx0, ry1 - ry0))
+            return
+
+        if self.tool == "crop_poly" and self._crop_poly_pts:
+            pts = list(self._crop_poly_pts) + [cur_pt]
+            qpoly = QPolygonF([QPointF(px, py) for px, py in pts])
+            painter.setPen(QPen(QColor("#0284c7"), 1.8 * inv_z, Qt.PenStyle.DashLine))
+            painter.setBrush(QBrush(QColor(14, 165, 233, 35)))
+            if len(pts) >= 3:
+                painter.drawPolygon(qpoly)
+            else:
+                painter.drawPolyline(qpoly)
+            for px, py in self._crop_poly_pts:
+                self._draw_cross_pin(painter, px, py, QColor("#0284c7"), inv_z)
+            return
 
         if self.tool == "align_1pt" and len(self._align_points) == 1:
             p1 = self._align_points[0]
@@ -1712,7 +2071,9 @@ class OverlayCanvasView(QWidget):
         snap = self._current_snap
         if snap is None:
             return
-        if self.tool == "drag_layer" or (self.tool == "pan" and self._dim_drag_mode != "vertex"):
+        if self.tool == "drag_layer" or (
+            self.tool == "pan" and self._dim_drag_mode != "vertex" and not self._dragging_clip_layer_id
+        ):
             return
 
         if snap.axis_segment_sheet is not None and self.tool in ("align_axis_x", "align_axis_y"):

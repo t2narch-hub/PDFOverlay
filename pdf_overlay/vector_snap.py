@@ -353,6 +353,8 @@ def find_snap_across_layers(
         if res is None:
             continue
         slx, sly, kind, d_local, seg = res
+        if layer.has_clip() and not layer.point_in_clip_local(slx, sly, margin=1.0):
+            continue
         sx, sy = layer.local_to_sheet(slx, sly, ref_drawing_scale)
         d_sheet = math.hypot(sx - sheet_x, sy - sheet_y)
 

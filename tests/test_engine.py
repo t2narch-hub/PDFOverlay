@@ -1088,6 +1088,174 @@ def test_batch_revision_history_mode() -> None:
         dlg.close()
 
 
+def test_layer_xclip_crop_and_export() -> None:
+    """Verify non-destructive Layer XCLIP: model serialization, OSNAP filtering, vector/raster export, and GUI Reset/Undo/Redo."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from pdf_overlay.main_window import MainWindow
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = os.path.join(tmp, "Detail_With_Titleblock.pdf")
+        w_mm, h_mm = 200.0, 150.0
+        w_pt, h_pt = w_mm * PT_PER_MM, h_mm * PT_PER_MM
+
+        # Create PDF with Drawing Box A (left: 20..80mm, 20..80mm) and Titleblock Box B (right: 130..190mm, 90..140mm)
+        doc = fitz.open()
+        page = doc.new_page(width=w_pt, height=h_pt)
+        sh = page.new_shape()
+        sh.draw_rect(fitz.Rect(20 * PT_PER_MM, 20 * PT_PER_MM, 80 * PT_PER_MM, 80 * PT_PER_MM))
+        sh.finish(color=(0, 0, 0), fill=(0, 0, 0), width=1.5)
+        sh.draw_rect(fitz.Rect(130 * PT_PER_MM, 90 * PT_PER_MM, 190 * PT_PER_MM, 140 * PT_PER_MM))
+        sh.finish(color=(0, 0, 0), fill=(0, 0, 0), width=1.5)
+        sh.commit()
+        doc.save(pdf_path)
+        doc.close()
+
+        # 1. Model geometry & serialization round-trip
+        layer = LayerModel(
+            file_path=pdf_path,
+            layer_name="Detail_Plan",
+            color="#2563eb",
+            page_width_pt=w_pt,
+            page_height_pt=h_pt,
+            is_reference=True,
+            dx_mm=10.0,
+            dy_mm=5.0,
+        )
+        assert not layer.has_clip()
+        clip_poly = [
+            (10.0 * PT_PER_MM, 10.0 * PT_PER_MM),
+            (95.0 * PT_PER_MM, 10.0 * PT_PER_MM),
+            (95.0 * PT_PER_MM, 95.0 * PT_PER_MM),
+            (10.0 * PT_PER_MM, 95.0 * PT_PER_MM),
+        ]
+        layer.clip_polygon = list(clip_poly)
+        layer.clip_is_rect = True
+        assert layer.has_clip()
+        assert layer.point_in_clip_local(50.0 * PT_PER_MM, 50.0 * PT_PER_MM)
+        assert not layer.point_in_clip_local(160.0 * PT_PER_MM, 115.0 * PT_PER_MM)
+
+        restored = LayerModel.from_dict(layer.to_dict())
+        assert restored.has_clip()
+        assert restored.clip_is_rect is True
+        assert len(restored.clip_polygon) == 4
+        assert abs(restored.clip_polygon[2][0] - 95.0 * PT_PER_MM) < 1e-4
+
+        # Backward compatibility when clip keys are absent
+        legacy_d = layer.to_dict()
+        legacy_d.pop("clip_polygon", None)
+        legacy_d.pop("clip_is_rect", None)
+        legacy_layer = LayerModel.from_dict(legacy_d)
+        assert not legacy_layer.has_clip()
+
+        # 2. OSNAP filtering: snaps inside clip (Box A corner), ignores outside clip (Box B corner)
+        doc_mgr = PDFDocumentManager()
+        try:
+            doc_mgr.get_vector_index(pdf_path, 0)
+            in_sx, in_sy = layer.local_to_sheet(20.0 * PT_PER_MM, 20.0 * PT_PER_MM, 100.0)
+            out_sx, out_sy = layer.local_to_sheet(130.0 * PT_PER_MM, 90.0 * PT_PER_MM, 100.0)
+
+            snap_in = find_snap_across_layers(
+                in_sx + 1.0,
+                in_sy + 1.0,
+                radius_sheet_pt=10.0,
+                layers=[layer],
+                vector_indices=doc_mgr.vector_indices,
+                ref_drawing_scale=100.0,
+            )
+            assert snap_in is not None, "Expected OSNAP hit inside XCLIP region"
+
+            snap_out = find_snap_across_layers(
+                out_sx + 1.0,
+                out_sy + 1.0,
+                radius_sheet_pt=10.0,
+                layers=[layer],
+                vector_indices=doc_mgr.vector_indices,
+                ref_drawing_scale=100.0,
+            )
+            assert snap_out is None, f"Expected OSNAP to ignore geometry outside XCLIP, got {snap_out}"
+
+            # 3. Export both Vector OCG and Raster OCG and inspect rendered pixels!
+            for mode in ("vector_ocg", "raster_ocg"):
+                out_pdf = os.path.join(tmp, f"out_{mode}.pdf")
+                export_layered_pdf(
+                    layers=[layer],
+                    doc_manager=doc_mgr,
+                    output_path=out_pdf,
+                    export_mode=mode,
+                    dpi=150,
+                    blend_mode="multiply",
+                )
+                assert os.path.exists(out_pdf)
+                rdoc = fitz.open(out_pdf)
+                rpage = rdoc[0]
+                mat = fitz.Matrix(2.0, 2.0)  # 144 DPI -> 2 px per pt
+                pix = rpage.get_pixmap(matrix=mat, colorspace=fitz.csRGB, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+
+                # Center of Box A (shifted by dx=10mm, dy=5mm -> 60mm, 55mm) MUST have blue ink
+                ax_px = int(round((50.0 + 10.0) * PT_PER_MM * 2.0))
+                ay_px = int(round((50.0 + 5.0) * PT_PER_MM * 2.0))
+                box_a_min = int(arr[ay_px - 3 : ay_px + 4, ax_px - 3 : ax_px + 4].min())
+                assert box_a_min < 180, f"{mode}: Expected inked pixels inside clip Box A, got min={box_a_min}"
+
+                # Center of Box B (shifted by dx=10mm, dy=5mm -> 170mm, 120mm) MUST be clipped to pure white!
+                bx_px = int(round((160.0 + 10.0) * PT_PER_MM * 2.0))
+                by_px = int(round((115.0 + 5.0) * PT_PER_MM * 2.0))
+                box_b_min = int(arr[by_px - 3 : by_px + 4, bx_px - 3 : bx_px + 4].min())
+                assert box_b_min >= 252, f"{mode}: Expected pure white outside clip Box B, got min={box_b_min}"
+                rdoc.close()
+        finally:
+            doc_mgr.close_all()
+
+        # 4. Headless GUI test: Crop Rect -> Reset Clip badge visible -> Undo/Redo -> Reset Clip button -> Delete key
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        win.load_pdf_files([pdf_path])
+        assert len(win.layers) == 1
+        gui_layer = win.layers[0]
+        card = win.layer_panel._cards[gui_layer.id]
+        assert not card.clip_sub_wrap.isVisibleTo(card)
+
+        # Commit rectangular XCLIP
+        win.canvas._commit_crop_rect((10.0 * PT_PER_MM, 10.0 * PT_PER_MM), (95.0 * PT_PER_MM, 95.0 * PT_PER_MM))
+        app.processEvents()
+        assert gui_layer.has_clip() and gui_layer.clip_is_rect
+        assert card.clip_sub_wrap.isVisibleTo(card)
+        assert card.btn_reset_clip.isVisibleTo(card)
+        assert win.canvas.selected_clip_layer_id == gui_layer.id
+        # Exercise paintEvent with clip path + selection handles
+        _ = win.canvas.grab()
+
+        # Undo restores unclipped state
+        win.undo()
+        app.processEvents()
+        assert not gui_layer.has_clip()
+        assert not card.clip_sub_wrap.isVisibleTo(card)
+
+        # Redo re-applies clip
+        win.redo()
+        app.processEvents()
+        assert gui_layer.has_clip()
+        assert card.clip_sub_wrap.isVisibleTo(card)
+
+        # Clicking sidebar Reset Clip button clears clip cleanly (and is undoable)
+        card.btn_reset_clip.click()
+        app.processEvents()
+        assert not gui_layer.has_clip()
+        assert not card.clip_sub_wrap.isVisibleTo(card)
+
+        # Undo brings clip back, then Delete key helper clears it again
+        win.undo()
+        app.processEvents()
+        assert gui_layer.has_clip()
+        win.canvas._set_selected_clip(gui_layer.id)
+        win.canvas.delete_selected_clip()
+        app.processEvents()
+        assert not gui_layer.has_clip()
+        win.close()
+
+
 if __name__ == "__main__":
     test_full_pipeline()
     test_ortho_projection_and_snap_priority()
@@ -1096,4 +1264,5 @@ if __name__ == "__main__":
     test_batch_overlay_engine_and_dialog()
     test_batch_smart_match_rules()
     test_batch_revision_history_mode()
+    test_layer_xclip_crop_and_export()
     test_gui_smoke()

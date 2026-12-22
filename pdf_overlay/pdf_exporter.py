@@ -7,7 +7,7 @@ from typing import Callable, List, Optional, Tuple
 
 import pymupdf as fitz  # PyMuPDF
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .models import DimensionItem, LayerModel, PT_PER_MM, TextNoteItem, hex_to_rgb_norm
 from .pdf_engine import (
@@ -720,10 +720,20 @@ def export_layered_pdf(
                         e = dx_pt + eff_scale * (c_val * ox - sn_val * oy_u)
                         f = sheet_h_pt - dy_pt - eff_scale * (sn_val * ox + c_val * oy_u)
 
+                        clip_ops = ""
+                        if layer.has_clip():
+                            c_pts = layer.clip_polygon
+                            c_lines = [f"{c_pts[0][0]:.4f} {src_h - c_pts[0][1]:.4f} m"]
+                            for cpx, cpy in c_pts[1:]:
+                                c_lines.append(f"{cpx:.4f} {src_h - cpy:.4f} l")
+                            c_lines.append("h W n")
+                            clip_ops = "\n".join(c_lines) + "\n"
+
                         new_stream = (
                             f"q\n"
                             f"/{gs_name} gs\n"
                             f"{a:.6f} {b:.6f} {c_m:.6f} {d:.6f} {e:.6f} {f:.6f} cm\n"
+                            f"{clip_ops}"
                             f"{fm_name} Do\n"
                             f"Q\n"
                         ).encode("latin1")
@@ -748,6 +758,18 @@ def export_layered_pdf(
                 layer.file_path, layer.page_num, dpi=src_render_dpi, use_cache=False
             )
 
+            def _clip_local_pil(img: Image.Image, outside_fill) -> Image.Image:
+                if not layer.has_clip():
+                    return img
+                sx_px = img.width / max(1e-6, layer.page_width_pt)
+                sy_px = img.height / max(1e-6, layer.page_height_pt)
+                px_poly = [(px * sx_px, py * sy_px) for px, py in layer.clip_polygon]
+                mask = Image.new("L", img.size, 0)
+                ImageDraw.Draw(mask).polygon(px_poly, fill=255)
+                out_im = Image.new(img.mode, img.size, outside_fill)
+                out_im.paste(img, mask=mask)
+                return out_im
+
             buf = io.BytesIO()
             if layer.keep_original_color:
                 # Preserve original colors on pure white bg (white vanishes under /BM /Multiply & /Darken)
@@ -758,7 +780,7 @@ def export_layered_pdf(
                     enhance_thin_lines=enhance_thin_lines,
                     keep_original_color=True,
                 )
-                src_pil = Image.fromarray(white_rgb, mode="RGB")
+                src_pil = _clip_local_pil(Image.fromarray(white_rgb, mode="RGB"), (255, 255, 255))
                 if layer.flip_h:
                     src_pil = src_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
                 if layer.flip_v:
@@ -788,7 +810,7 @@ def export_layered_pdf(
                     opacity_pct=layer.opacity,
                     enhance_thin_lines=enhance_thin_lines,
                 )
-                ink_pil = Image.fromarray(ink_u8, mode="L")
+                ink_pil = _clip_local_pil(Image.fromarray(ink_u8, mode="L"), 0)
                 if layer.flip_h:
                     ink_pil = ink_pil.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
                 if layer.flip_v:
