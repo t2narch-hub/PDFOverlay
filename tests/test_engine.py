@@ -1113,8 +1113,12 @@ def test_layer_xclip_crop_and_export() -> None:
 
         # 1. Model geometry & serialization round-trip
         layer = LayerModel(
+            id="xclip_l1",
             file_path=pdf_path,
+            base_name="Detail_With_Titleblock.pdf",
             layer_name="Detail_Plan",
+            page_num=0,
+            page_count=1,
             color="#2563eb",
             page_width_pt=w_pt,
             page_height_pt=h_pt,
