@@ -514,11 +514,12 @@ class SnapResult:
     sheet_y: float
     local_x: float
     local_y: float
-    kind: str  # "INT", "END", "MID", "AXIS", "NEA"
+    kind: str  # "INT", "END", "QUA", "CEN", "MID", "PER", "GRID", "AXIS", "NEA"
     layer_id: str
     distance_pt: float
     axis_segment_sheet: Tuple[Tuple[float, float], Tuple[float, float]] | None = None
     axis_orientation: str = ""  # "V", "H", "ANG"
+    label: str = ""  # Optional grid label (e.g. "N6" or "N6×A")
 
 
 @dataclass

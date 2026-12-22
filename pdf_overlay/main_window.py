@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -470,8 +470,8 @@ class CalibrateScaleDialog(QDialog):
 
         layout = QVBoxLayout(self)
         info = QLabel(
-            f"Measured distance on Reference sheet: <b>{measured_paper_mm:.2f} mm</b> (paper)<br>"
-            f"At current Reference scale (1:{ref_scale:g}): <b>{measured_paper_mm * ref_scale:.1f} mm</b> (real)"
+            f"Measured distance on Reference sheet: <b>{measured_paper_mm:.4f} mm</b> (paper)<br>"
+            f"At current Reference scale (1:{ref_scale:g}): <b>{measured_paper_mm * ref_scale:.2f} mm</b> (real)"
         )
         info.setStyleSheet("background: #f3f4f6; padding: 8px; border-radius: 5px;")
         layout.addWidget(info)
@@ -485,7 +485,7 @@ class CalibrateScaleDialog(QDialog):
         form.addRow("Known real-world distance:", self.spn_real_mm)
         layout.addLayout(form)
 
-        self.rad_ref = QRadioButton("Update Reference Drawing Scale (for Dimensions & Reference 1:N)")
+        self.rad_ref = QRadioButton("Update Reference Drawing Scale (Exact 1:N for Dimensions & Reference)")
         self.rad_layer = QRadioButton(f"Adjust Active Layer Fine Scale ('{active_layer_name}') to match distance")
         if is_active_ref:
             self.rad_ref.setChecked(True)
@@ -502,6 +502,129 @@ class CalibrateScaleDialog(QDialog):
 
     def get_result(self) -> Tuple[float, bool]:
         return (self.spn_real_mm.value(), self.rad_ref.isChecked())
+
+
+class GridAutoScaleDialog(QDialog):
+    """Confirmation dialog for 1-click Construction Grid detection & exact float64 scale calibration."""
+
+    def __init__(
+        self,
+        result,
+        layer_name: str,
+        is_target_ref: bool,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Auto-Scale by Construction Grid")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.selected_scale: Optional[float] = None
+        self.update_ref: bool = True
+        self.manual_calib_requested: bool = False
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        has_scale = result.recommended_scale is not None and result.consensus_bays > 0
+        if has_scale:
+            ratio = float(result.recommended_scale)
+            nearest = float(result.nearest_standard_scale or ratio)
+            hdr = QLabel(
+                f"<b>{layer_name}</b> — Detected <b>{len(result.grids)}</b> grid axes · "
+                f"<b>{result.consensus_bays}/{max(result.total_adjacent_bays, result.consensus_bays)}</b> "
+                f"bays matched consensus scale"
+            )
+            hdr.setWordWrap(True)
+            lay.addWidget(hdr)
+
+            lines: List[str] = []
+            for bay in result.bays[:6]:
+                lines.append(
+                    f"  {bay.grid_a} ↔ {bay.grid_b}   |   {bay.raw_text} ({bay.dim_value_mm:.0f} mm)"
+                    f"   |   {bay.paper_dist_mm:.2f} mm  →  1 : {bay.implied_scale:.4f}"
+                )
+            if len(result.bays) > 6:
+                lines.append(f"  … +{len(result.bays) - 6} more")
+            box = QLabel("\n".join(lines))
+            box.setStyleSheet(
+                "font-family: Consolas, monospace; font-size: 11px; "
+                "background: #f3f4f6; padding: 8px 10px; border-radius: 6px;"
+            )
+            lay.addWidget(box)
+
+            note = QLabel(
+                "Detected slight Fit-to-Page / PDF coordinate drift — Apply Exact preserves full float64 precision."
+                if (result.is_fit_to_page or abs(ratio - nearest) > 1e-4)
+                else f"Matches standard metric scale 1:{int(round(nearest))} (confidence {int(round(result.confidence * 100))}%)."
+            )
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #475569; font-size: 11px;")
+            lay.addWidget(note)
+
+            self.rad_ref = QRadioButton("Apply to Reference Drawing Scale (1:N)")
+            self.rad_layer = QRadioButton(f"Apply to Active Layer Scale ('{layer_name}')")
+            if is_target_ref:
+                self.rad_ref.setChecked(True)
+                self.rad_layer.setEnabled(False)
+            else:
+                self.rad_layer.setChecked(True)
+            lay.addWidget(self.rad_ref)
+            lay.addWidget(self.rad_layer)
+
+            row = QHBoxLayout()
+            btn_calib = QPushButton("Manual Calib (C)")
+            btn_calib.clicked.connect(self._on_manual)
+            row.addWidget(btn_calib)
+            row.addStretch()
+
+            btn_std = QPushButton(f"Use 1:{int(round(nearest))}")
+            btn_std.clicked.connect(lambda: self._accept_scale(nearest))
+            btn_exact = QPushButton(f"Apply Exact (1:{ratio:.4f})")
+            btn_exact.clicked.connect(lambda: self._accept_scale(ratio))
+            if result.is_fit_to_page or abs(ratio - nearest) > 1e-4:
+                btn_exact.setDefault(True)
+                row.addWidget(btn_std)
+                row.addWidget(btn_exact)
+            else:
+                btn_std.setDefault(True)
+                row.addWidget(btn_exact)
+                row.addWidget(btn_std)
+            lay.addLayout(row)
+        else:
+            msg = (
+                f"Detected <b>{len(result.grids)}</b> grid axes on '{layer_name}', "
+                "but no matching bay dimension numbers were found."
+                if result.grids
+                else f"No standard grid bubbles or grid layers were detected on '{layer_name}'."
+            )
+            lbl = QLabel(msg)
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl)
+
+            tip = QLabel("Use Calib (C) to snap directly onto any grid line, bubble intersection, or dim tick.")
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color: #475569; font-size: 11px;")
+            lay.addWidget(tip)
+
+            row = QHBoxLayout()
+            row.addStretch()
+            btn_cancel = QPushButton("Cancel")
+            btn_cancel.clicked.connect(self.reject)
+            btn_calib = QPushButton("Open Calib (C)")
+            btn_calib.setDefault(True)
+            btn_calib.clicked.connect(self._on_manual)
+            row.addWidget(btn_cancel)
+            row.addWidget(btn_calib)
+            lay.addLayout(row)
+
+    def _accept_scale(self, scale: float) -> None:
+        self.selected_scale = float(scale)
+        self.update_ref = self.rad_ref.isChecked()
+        self.accept()
+
+    def _on_manual(self) -> None:
+        self.manual_calib_requested = True
+        self.reject()
 
 
 class _TabStripWidget(QWidget):
@@ -1278,11 +1401,13 @@ class MainWindow(QMainWindow):
         self.chk_osnap = self._make_toggle_pill(
             "OSNAP",
             True,
-            "Toggle Vector & 4-Corner Sheet Object Snap (On/Off)",
+            "Toggle Vector, Grid & 4-Corner Sheet Object Snap (F3)",
             lambda v: setattr(self.canvas, "osnap_enabled", v),
             obj_name="OsnapPill",
         )
         tb.addWidget(self.chk_osnap)
+        sc_f3 = QShortcut(QKeySequence("F3"), self)
+        sc_f3.activated.connect(self.chk_osnap.toggle)
 
         self.chk_snap_int = self._make_toggle_pill(
             "INT", True, "Snap to Grid / Line Intersections (On/Off)", lambda v: setattr(self.canvas, "snap_int", v)
@@ -1384,6 +1509,13 @@ class MainWindow(QMainWindow):
         add_tool("dim_area", "Area (A)", "A", "Polygon Area (A): Click corners, Right-click/Enter to close")
         add_tool("add_text", "Text (T)", "T", "Add Quick Text Note (T): Click on drawing to place text (font, size, boundary, background)")
         add_tool("calibrate_scale", "Calib (C)", "C", "Calibrate Scale (C): Click 2 known points and enter real distance in mm")
+
+        self.btn_auto_grid = QPushButton("Auto-Grid")
+        self.btn_auto_grid.setToolTip(
+            "Auto-Scale by Construction Grid: detect grid bubbles & bay dimensions (e.g. N6↔N7 = 9000) to calibrate exact 1:N scale"
+        )
+        self.btn_auto_grid.clicked.connect(self.run_auto_scale_by_grid)
+        tb.addWidget(self.btn_auto_grid)
 
         tb.addSeparator()
 
@@ -2662,24 +2794,66 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             real_mm, update_ref = dlg.get_result()
-            if measured_paper_mm > 1e-4 and real_mm > 0:
+            if dist_sheet_pt > 1e-6 and real_mm > 0:
                 if update_ref:
-                    new_scale = round(real_mm / measured_paper_mm, 3)
+                    # Full float64 precision (no 3-decimal rounding!) so measuring the calibrated span
+                    # yields exact real_mm (e.g. 9000.000 mm, never 8999.999 mm).
+                    new_scale = (real_mm / dist_sheet_pt) / MM_PER_PT
                     ref.drawing_scale = new_scale
                     self.layer_panel.rebuild(self.layers, self.active_layer_id)
                     self.canvas.update()
                     self._mark_modified(True)
-                    self.set_status(f"Calibrated Reference Scale to 1:{new_scale:g}")
+                    self.set_status(f"Calibrated Reference Scale to Exact 1:{new_scale:.4f}")
                 else:
-                    desired_paper_mm = real_mm / ref.drawing_scale
-                    factor = desired_paper_mm / measured_paper_mm
+                    desired_sheet_pt = (real_mm / ref.drawing_scale) / MM_PER_PT
+                    factor = desired_sheet_pt / dist_sheet_pt
                     old_snap = active.transform_snapshot()
-                    active.manual_scale_pct = round(active.manual_scale_pct * factor, 4)
+                    active.manual_scale_pct = active.manual_scale_pct * factor
                     self._on_canvas_layer_transformed(active.id, old_snap)
                     self.canvas.update()
                     self.set_status(
-                        f"Calibrated '{active.layer_name}' Fine Scale to {active.manual_scale_pct:.2f}%"
+                        f"Calibrated '{active.layer_name}' Fine Scale to Exact {active.manual_scale_pct:.4f}%"
                     )
+
+    def run_auto_scale_by_grid(self) -> None:
+        """Detect construction grid lines & bay dimensions on active/ref layer for 1-click Exact scale."""
+        ref = self.canvas.get_ref_layer()
+        target = self.canvas.get_active_layer() or ref
+        if ref is None or target is None:
+            return
+        vidx = self.doc_manager.get_vector_index(target.file_path, target.page_num)
+        from .grid_detector import GridDetectionResult
+
+        result = vidx.grid_result if vidx.grid_result is not None else GridDetectionResult()
+        self.canvas.set_grid_overlay(result if result.grids else None, target)
+        dlg = GridAutoScaleDialog(
+            result=result,
+            layer_name=target.layer_name,
+            is_target_ref=(target.id == ref.id),
+            parent=self,
+        )
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        self.canvas.set_grid_overlay(None, None)
+
+        if accepted and dlg.selected_scale and dlg.selected_scale > 0:
+            if dlg.update_ref or target.id == ref.id:
+                ref.drawing_scale = float(dlg.selected_scale)
+                self.layer_panel.rebuild(self.layers, self.active_layer_id)
+                self.canvas.sync_anchored_dimensions()
+                self.canvas.update()
+                self._mark_modified(True)
+                self.set_status(f"Auto-Grid calibrated Reference Scale to Exact 1:{ref.drawing_scale:.4f}")
+            else:
+                old_snap = target.transform_snapshot()
+                target.drawing_scale = float(dlg.selected_scale)
+                target.manual_scale_pct = 100.0
+                self._on_canvas_layer_transformed(target.id, old_snap)
+                self.canvas.update()
+                self.set_status(
+                    f"Auto-Grid calibrated '{target.layer_name}' Scale to Exact 1:{target.drawing_scale:.4f}"
+                )
+        elif dlg.manual_calib_requested:
+            self.set_active_tool("calibrate_scale")
 
     # --- Project Save / Load (.pdfovl) ---
 

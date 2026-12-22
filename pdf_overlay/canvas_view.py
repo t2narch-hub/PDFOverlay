@@ -188,6 +188,7 @@ class OverlayCanvasView(QWidget):
 
         self._cursor_sheet: Tuple[float, float] = (0.0, 0.0)
         self._current_snap: Optional[SnapResult] = None
+        self._grid_overlay: Optional[Tuple[Any, LayerModel]] = None  # (GridDetectionResult, LayerModel)
 
         # Multi-step tool buffers
         self._align_points: List[Tuple[float, float]] = []
@@ -195,6 +196,10 @@ class OverlayCanvasView(QWidget):
         self._dim_anchors: List[Optional[Dict[str, Any]]] = []
         self._dim_placing_offset: bool = False
         self._dim_preview_offset: float = 14.0
+
+    def set_grid_overlay(self, result: Any, layer: Optional[LayerModel] = None) -> None:
+        self._grid_overlay = (result, layer) if (result is not None and layer is not None) else None
+        self.update()
 
     # --- Reference sheet helpers ---
 
@@ -582,6 +587,16 @@ class OverlayCanvasView(QWidget):
                 target_layers = others if others else self.layers
                 preferred_layer_id = None
 
+        ref_pt_sheet: Optional[Tuple[float, float]] = None
+        if (
+            self.tool in ("dim_distance", "dim_perimeter", "dim_area", "calibrate_scale")
+            and self._dim_points
+            and not self._dim_placing_offset
+        ):
+            ref_pt_sheet = self._dim_points[-1]
+        elif self.tool == "crop_poly" and self._crop_poly_pts:
+            ref_pt_sheet = self._crop_poly_pts[-1]
+
         return find_snap_across_layers(
             sheet_x=sheet_x,
             sheet_y=sheet_y,
@@ -595,6 +610,7 @@ class OverlayCanvasView(QWidget):
             enable_axis=self.snap_axis,
             axis_only=axis_only,
             preferred_layer_id=preferred_layer_id,
+            ref_pt_sheet=ref_pt_sheet,
         )
 
     def _effective_cursor_point(self, modifiers: Qt.KeyboardModifier) -> Tuple[float, float]:
@@ -1420,16 +1436,16 @@ class OverlayCanvasView(QWidget):
             new_rot_deg = active.rotation_deg
 
         base_ratio = max(1e-9, active.drawing_scale / max(1e-9, ref_scale))
-        active.manual_scale_pct = round((new_eff_scale / base_ratio) * 100.0, 4)
-        active.rotation_deg = round(new_rot_deg, 3)
+        active.manual_scale_pct = (new_eff_scale / base_ratio) * 100.0
+        active.rotation_deg = new_rot_deg
 
         rad = math.radians(active.rotation_deg)
         c, sn = math.cos(rad), math.sin(rad)
         eff = active.effective_scale(ref_scale)
         dx_pt = a_s[0] - eff * (c * lx1 - sn * ly1)
         dy_pt = a_s[1] - eff * (sn * lx1 + c * ly1)
-        active.dx_mm = round(dx_pt * MM_PER_PT, 3)
-        active.dy_mm = round(dy_pt * MM_PER_PT, 3)
+        active.dx_mm = dx_pt * MM_PER_PT
+        active.dy_mm = dy_pt * MM_PER_PT
 
         self.sync_anchored_dimensions()
         self.layer_transformed.emit(active.id, old_snap)
@@ -1686,6 +1702,10 @@ class OverlayCanvasView(QWidget):
         # Draw crisp screen-space handles for selected measurement & selected XCLIP boundary
         self._paint_selected_dim_handles(painter)
         self._paint_selected_clip_handles(painter)
+
+        # Draw Construction Grid detection preview overlay when Auto-Grid dialog is open
+        if self._grid_overlay is not None:
+            self._paint_grid_overlay(painter, ref_scale)
 
         # Draw crisp OSNAP marker
         self._paint_snap_marker(painter)
@@ -2067,6 +2087,72 @@ class OverlayCanvasView(QWidget):
         painter.drawLine(QPointF(x, y - r), QPointF(x, y + r))
         painter.drawEllipse(QPointF(x, y), r * 0.65, r * 0.65)
 
+    def _paint_grid_overlay(self, painter: QPainter, ref_scale: float) -> None:
+        if self._grid_overlay is None:
+            return
+        result, layer = self._grid_overlay
+        if not result.grids:
+            return
+        painter.save()
+        grid_pen = QPen(QColor(16, 185, 129, 190), 1.4, Qt.PenStyle.DashDotLine)
+        bay_pen = QPen(QColor(34, 197, 94, 230), 2.2, Qt.PenStyle.SolidLine)
+        painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+
+        for g in result.grids:
+            painter.setPen(grid_pen)
+            if g.orientation == "V":
+                p0s = layer.local_to_sheet(g.coord_pt, g.span_min_pt, ref_scale)
+                p1s = layer.local_to_sheet(g.coord_pt, g.span_max_pt, ref_scale)
+            else:
+                p0s = layer.local_to_sheet(g.span_min_pt, g.coord_pt, ref_scale)
+                p1s = layer.local_to_sheet(g.span_max_pt, g.coord_pt, ref_scale)
+            sp0 = self.sheet_to_screen(*p0s)
+            sp1 = self.sheet_to_screen(*p1s)
+            painter.drawLine(sp0, sp1)
+
+            if g.bubble_center is not None:
+                bs = layer.local_to_sheet(g.bubble_center[0], g.bubble_center[1], ref_scale)
+                bp = self.sheet_to_screen(*bs)
+            else:
+                bp = sp0
+            pill_w = max(28.0, len(g.label) * 7.5 + 12.0)
+            pill = QRectF(bp.x() - pill_w * 0.5, bp.y() - 10.0, pill_w, 19.0)
+            painter.setBrush(QColor(15, 36, 30, 225))
+            painter.setPen(QPen(QColor("#10b981"), 1.2))
+            painter.drawRoundedRect(pill, 6, 6)
+            painter.setPen(QColor("#6ee7b7"))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, g.label)
+
+        for bay in result.bays:
+            painter.setPen(bay_pen)
+            if bay.orientation == "V":
+                y_w = bay.dim_pos_pt[1]
+                a_s = layer.local_to_sheet(bay.coord_a_pt, y_w, ref_scale)
+                b_s = layer.local_to_sheet(bay.coord_b_pt, y_w, ref_scale)
+            else:
+                x_w = bay.dim_pos_pt[0]
+                a_s = layer.local_to_sheet(x_w, bay.coord_a_pt, ref_scale)
+                b_s = layer.local_to_sheet(x_w, bay.coord_b_pt, ref_scale)
+            sa = self.sheet_to_screen(*a_s)
+            sb = self.sheet_to_screen(*b_s)
+            painter.drawLine(sa, sb)
+            painter.setBrush(QColor("#22c55e"))
+            painter.setPen(QPen(Qt.GlobalColor.white, 1.2))
+            painter.drawEllipse(sa, 3.8, 3.8)
+            painter.drawEllipse(sb, 3.8, 3.8)
+
+            mx = 0.5 * (sa.x() + sb.x())
+            my = 0.5 * (sa.y() + sb.y())
+            tag = f"{bay.grid_a}↔{bay.grid_b}: {bay.raw_text}"
+            tw = max(76.0, len(tag) * 6.5 + 14.0)
+            rect = QRectF(mx - tw * 0.5, my - 22.0, tw, 18.0)
+            painter.setBrush(QColor(20, 42, 30, 235))
+            painter.setPen(QPen(QColor("#22c55e"), 1.2))
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QColor("#86efac"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tag)
+        painter.restore()
+
     def _paint_snap_marker(self, painter: QPainter) -> None:
         snap = self._current_snap
         if snap is None:
@@ -2088,32 +2174,60 @@ class OverlayCanvasView(QWidget):
         colors = {
             "INT": QColor("#16a34a"),
             "END": QColor("#ea580c"),
+            "QUA": QColor("#16a34a"),
+            "CEN": QColor("#16a34a"),
             "MID": QColor("#0891b2"),
+            "PER": QColor("#22c55e"),
+            "GRID": QColor("#10b981"),
             "AXIS": QColor("#d946ef"),
             "NEA": QColor("#7c3aed"),
         }
         col = colors.get(snap.kind, QColor("#16a34a"))
-        painter.setPen(QPen(col, 1.8))
+        painter.setPen(QPen(col, 1.9))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        s = 6.0
+        s = 6.5
         if snap.kind == "INT":
             painter.drawLine(QPointF(cx - s, cy - s), QPointF(cx + s, cy + s))
             painter.drawLine(QPointF(cx - s, cy + s), QPointF(cx + s, cy - s))
-            painter.drawRect(QRectF(cx - s, cy - s, s * 2, s * 2))
         elif snap.kind == "END":
             painter.drawRect(QRectF(cx - s, cy - s, s * 2, s * 2))
         elif snap.kind == "MID":
             tri = QPolygonF([QPointF(cx, cy - s), QPointF(cx - s, cy + s), QPointF(cx + s, cy + s)])
             painter.drawPolygon(tri)
+        elif snap.kind == "QUA":
+            dia = QPolygonF([QPointF(cx, cy - s - 1), QPointF(cx + s + 1, cy), QPointF(cx, cy + s + 1), QPointF(cx - s - 1, cy)])
+            painter.drawPolygon(dia)
+        elif snap.kind == "CEN":
+            painter.drawEllipse(QPointF(cx, cy), s, s)
+            painter.setBrush(col)
+            painter.drawEllipse(QPointF(cx, cy), 1.8, 1.8)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif snap.kind == "PER":
+            painter.drawLine(QPointF(cx - s, cy - s), QPointF(cx - s, cy + s))
+            painter.drawLine(QPointF(cx - s, cy + s), QPointF(cx + s, cy + s))
+            painter.drawLine(QPointF(cx - s, cy), QPointF(cx, cy))
+            painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + s))
+        elif snap.kind == "GRID":
+            dia = QPolygonF([QPointF(cx, cy - s), QPointF(cx + s, cy), QPointF(cx, cy + s), QPointF(cx - s, cy)])
+            painter.drawPolygon(dia)
+            painter.drawRect(QRectF(cx - 2.3, cy - 2.3, 4.6, 4.6))
         else:
             dia = QPolygonF([QPointF(cx, cy - s), QPointF(cx + s, cy), QPointF(cx, cy + s), QPointF(cx - s, cy)])
             painter.drawPolygon(dia)
 
-        tag = snap.kind
-        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        rect = QRectF(cx + 10, cy - 16, 48, 16)
-        painter.fillRect(rect, QColor(17, 24, 39, 205))
+        if snap.kind == "GRID" and snap.label:
+            tag = f"GRID: {snap.label}"
+        elif snap.label:
+            tag = f"{snap.kind} · {snap.label}"
+        else:
+            tag = snap.kind
+        font = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = QFontMetricsF(font)
+        tw = max(44.0, fm.horizontalAdvance(tag) + 12.0)
+        rect = QRectF(cx + 10, cy - 16, tw, 17)
+        painter.fillRect(rect, QColor(17, 24, 39, 215))
         painter.setPen(Qt.GlobalColor.white)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tag)
 
