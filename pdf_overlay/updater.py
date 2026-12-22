@@ -148,32 +148,247 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+def default_update_staging_dir() -> Path:
+    """Stage downloaded updates in %TEMP%/PDFOverlayUpdate so Desktop/OneDrive stays clean and unlocked."""
+    return Path(tempfile.gettempdir()) / "PDFOverlayUpdate"
+
+
+def can_overwrite_exe(exe_path: Path) -> bool:
+    """Return True if the directory containing `exe_path` is writable by the current user."""
+    parent = Path(exe_path).parent
+    probe = parent / f".pdfoverlay_write_test_{os.getpid()}.tmp"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def cleanup_old_update_artifacts(exe_path: Optional[Path] = None) -> None:
-    """Remove leftover `.bak` / `.part` artifacts after a previous self-update."""
+    """Remove leftover `.bak` / `.old` / `.part` / `_update.exe` artifacts after a previous self-update."""
     target = exe_path or current_exe_path()
-    if target is None:
-        return
-    parent = target.parent
-    for name in (
-        f"{target.name}.bak",
-        "PDFOverlayTool_update.exe.part",
-        "PDFOverlayTool_update.exe",
-    ):
-        p = parent / name
-        if p.is_file():
-            try:
-                p.unlink()
-            except OSError:
-                pass
+    if target is not None:
+        parent = target.parent
+        for name in (
+            f"{target.name}.bak",
+            f"{target.name}.old",
+            "PDFOverlayTool_update.exe.part",
+            "PDFOverlayTool_update.exe",
+        ):
+            p = parent / name
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    # Also clean stale staged files in %TEMP%/PDFOverlayUpdate (keep last_update.log for diagnostics)
+    staging = default_update_staging_dir()
+    if staging.is_dir():
+        for name in (
+            "PDFOverlayTool_update.exe.part",
+            "PDFOverlayTool_update.exe",
+            "PDFOverlayTool.exe.bak",
+        ):
+            p = staging / name
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
+def _ps_quote(value: str) -> str:
+    """Return a PowerShell single-quoted literal (immune to $, (), &, %, spaces, Unicode)."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _clean_relaunch_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Strip PyInstaller --onefile internal env vars so the relaunched EXE boots cleanly."""
+    src = dict(os.environ if base_env is None else base_env)
+    mei_dir = str(getattr(sys, "_MEIPASS", "") or "").lower()
+    cleaned: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if (
+            ku.startswith("_MEI")
+            or ku.startswith("_PYI_")
+            or ku in (
+                "TCL_LIBRARY",
+                "TK_LIBRARY",
+                "QT_PLUGIN_PATH",
+                "QT_QPA_PLATFORM_PLUGIN_PATH",
+                "PYTHONHOME",
+                "PYTHONPATH",
+            )
+        ):
+            continue
+        if ku == "PATH":
+            parts = [
+                p
+                for p in v.split(os.pathsep)
+                if p
+                and "\\_mei" not in p.lower()
+                and "/_mei" not in p.lower()
+                and (not mei_dir or p.lower().rstrip("\\/") != mei_dir.rstrip("\\/"))
+            ]
+            cleaned[k] = os.pathsep.join(parts)
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def build_windows_updater_ps1(
+    current_exe: Path,
+    new_exe: Path,
+    pid: int,
+    parent_pid: Optional[int] = None,
+    log_path: Optional[Path] = None,
+    relaunch: bool = True,
+) -> str:
+    """Generate a robust PowerShell self-updater for Windows portable PyInstaller --onefile EXEs.
+
+    Handles:
+    - True detached sleeping (`Start-Sleep` works with hidden/no-console processes, unlike `timeout.exe`).
+    - Waiting for BOTH child Python PID and PyInstaller parent bootloader PID + matching EXE paths.
+    - Unicode / Vietnamese / spaces / parentheses paths (e.g. OneDrive Business Desktop).
+    - Transient locks from OneDrive sync, Windows Defender, or `_MEI` cleanup (retries up to 30s).
+    - In-place copy overwrite (preserves Desktop icon position) with rename fallback + atomic rollback.
+    """
+    cur_q = _ps_quote(str(Path(current_exe)))
+    new_q = _ps_quote(str(Path(new_exe)))
+    bak_path = Path(new_exe).parent / f"{Path(current_exe).name}.bak"
+    bak_q = _ps_quote(str(bak_path))
+    old_path = Path(current_exe).parent / f"{Path(current_exe).name}.old"
+    old_q = _ps_quote(str(old_path))
+    log_q = _ps_quote(str(log_path or (default_update_staging_dir() / "last_update.log")))
+    ppid_val = int(parent_pid) if parent_pid and int(parent_pid) > 0 and int(parent_pid) != int(pid) else 0
+    relaunch_flag = "$true" if relaunch else "$false"
+
+    return (
+        "$ErrorActionPreference = 'Stop'\r\n"
+        f"$Cur = {cur_q}\r\n"
+        f"$New = {new_q}\r\n"
+        f"$Bak = {bak_q}\r\n"
+        f"$Old = {old_q}\r\n"
+        f"$Log = {log_q}\r\n"
+        f"$ChildPid = {int(pid)}\r\n"
+        f"$ParentPid = {ppid_val}\r\n"
+        f"$DoRelaunch = {relaunch_flag}\r\n"
+        "\r\n"
+        "function Write-Log([string]$Msg) {\r\n"
+        "    try {\r\n"
+        "        $dir = Split-Path -Parent $Log\r\n"
+        "        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }\r\n"
+        "        Add-Content -LiteralPath $Log -Value (\"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg\") -Encoding UTF8\r\n"
+        "    } catch {}\r\n"
+        "}\r\n"
+        "\r\n"
+        "Write-Log \"Updater started: Cur=$Cur New=$New ChildPid=$ChildPid ParentPid=$ParentPid\"\r\n"
+        "\r\n"
+        "# 1. Wait for child Python process AND PyInstaller parent bootloader process to exit\r\n"
+        "$curNorm = $Cur.ToLowerInvariant()\r\n"
+        "for ($i = 0; $i -lt 90; $i++) {\r\n"
+        "    $alive = $false\r\n"
+        "    if (Get-Process -Id $ChildPid -ErrorAction SilentlyContinue) { $alive = $true }\r\n"
+        "    if (-not $alive -and $ParentPid -gt 0) {\r\n"
+        "        $pp = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue\r\n"
+        "        if ($pp) {\r\n"
+        "            try {\r\n"
+        "                if ($pp.Path -and $pp.Path.ToLowerInvariant() -eq $curNorm) { $alive = $true }\r\n"
+        "            } catch {}\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "    if (-not $alive) { break }\r\n"
+        "    Start-Sleep -Milliseconds 500\r\n"
+        "}\r\n"
+        "Start-Sleep -Milliseconds 600\r\n"
+        "\r\n"
+        "# 2. Backup existing EXE into staging folder before overwriting\r\n"
+        "$hasBackup = $false\r\n"
+        "if (Test-Path -LiteralPath $Cur) {\r\n"
+        "    try {\r\n"
+        "        [System.IO.File]::Copy($Cur, $Bak, $true)\r\n"
+        "        $hasBackup = $true\r\n"
+        "    } catch {\r\n"
+        "        Write-Log \"Backup warning: $($_.Exception.Message)\"\r\n"
+        "    }\r\n"
+        "}\r\n"
+        "\r\n"
+        "# 3. Overwrite target EXE with 30s retry loop (handles PyInstaller _MEI, OneDrive & Defender locks)\r\n"
+        "$expectedSize = (Get-Item -LiteralPath $New).Length\r\n"
+        "$swapped = $false\r\n"
+        "for ($attempt = 1; $attempt -le 60; $attempt++) {\r\n"
+        "    try {\r\n"
+        "        [System.IO.File]::Copy($New, $Cur, $true)\r\n"
+        "        if ((Get-Item -LiteralPath $Cur).Length -eq $expectedSize) {\r\n"
+        "            $swapped = $true\r\n"
+        "            Write-Log \"Replaced in-place on attempt $attempt\"\r\n"
+        "            break\r\n"
+        "        }\r\n"
+        "    } catch {\r\n"
+        "        # Fallback: Windows allows renaming a read-locked EXE (e.g. OneDrive/Explorer preview) in same dir\r\n"
+        "        try {\r\n"
+        "            if (Test-Path -LiteralPath $Old) { Remove-Item -LiteralPath $Old -Force -ErrorAction SilentlyContinue }\r\n"
+        "            if (Test-Path -LiteralPath $Cur) {\r\n"
+        "                [System.IO.File]::Move($Cur, $Old)\r\n"
+        "            }\r\n"
+        "            [System.IO.File]::Copy($New, $Cur, $true)\r\n"
+        "            if ((Get-Item -LiteralPath $Cur).Length -eq $expectedSize) {\r\n"
+        "                $swapped = $true\r\n"
+        "                Write-Log \"Replaced via rename-fallback on attempt $attempt\"\r\n"
+        "                Remove-Item -LiteralPath $Old -Force -ErrorAction SilentlyContinue\r\n"
+        "                break\r\n"
+        "            }\r\n"
+        "        } catch {\r\n"
+        "            if (-not (Test-Path -LiteralPath $Cur) -and (Test-Path -LiteralPath $Old)) {\r\n"
+        "                try { [System.IO.File]::Move($Old, $Cur) } catch {}\r\n"
+        "            }\r\n"
+        "            if ($attempt -eq 1 -or ($attempt % 10 -eq 0)) {\r\n"
+        "                Write-Log \"Attempt $attempt locked: $($_.Exception.Message)\"\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "    Start-Sleep -Milliseconds 500\r\n"
+        "}\r\n"
+        "\r\n"
+        "if ($swapped) {\r\n"
+        "    Remove-Item -LiteralPath $New -Force -ErrorAction SilentlyContinue\r\n"
+        "    Remove-Item -LiteralPath $Bak -Force -ErrorAction SilentlyContinue\r\n"
+        "    Remove-Item -LiteralPath $Old -Force -ErrorAction SilentlyContinue\r\n"
+        "} else {\r\n"
+        "    Write-Log 'ERROR: Failed to replace EXE after 60 attempts; rolling back.'\r\n"
+        "    if (-not (Test-Path -LiteralPath $Cur) -and $hasBackup -and (Test-Path -LiteralPath $Bak)) {\r\n"
+        "        try { [System.IO.File]::Copy($Bak, $Cur, $true) } catch {}\r\n"
+        "    }\r\n"
+        "}\r\n"
+        "\r\n"
+        "# 4. Relaunch updated EXE cleanly from its folder\r\n"
+        "if ($DoRelaunch -and (Test-Path -LiteralPath $Cur)) {\r\n"
+        "    try {\r\n"
+        "        $workDir = Split-Path -Parent $Cur\r\n"
+        "        Start-Process -FilePath $Cur -WorkingDirectory $workDir\r\n"
+        "        Write-Log 'Relaunched EXE successfully.'\r\n"
+        "    } catch {\r\n"
+        "        Write-Log \"Relaunch error: $($_.Exception.Message)\"\r\n"
+        "    }\r\n"
+        "}\r\n"
+    )
 
 
 def build_windows_updater_script(current_exe: Path, new_exe: Path, pid: int) -> str:
-    """Generate a safe Windows batch script that swaps the EXE after PID exits and restarts it."""
+    """Legacy batch helper (fixed to use ping instead of broken detached timeout.exe + UTF-8 chcp 65001)."""
     cur_str = str(Path(current_exe))
     new_str = str(Path(new_exe))
     bak_str = f"{cur_str}.bak"
     return (
         "@echo off\r\n"
+        "chcp 65001 >NUL 2>&1\r\n"
         "setlocal EnableExtensions\r\n"
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"CUR={cur_str}\"\r\n"
@@ -185,19 +400,19 @@ def build_windows_updater_script(current_exe: Path, new_exe: Path, pid: int) -> 
         "if not errorlevel 1 (\r\n"
         "  set /a WAIT_TRIES+=1\r\n"
         "  if %WAIT_TRIES% GEQ 45 goto force_swap\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
+        "  ping -n 2 127.0.0.1 >NUL\r\n"
         "  goto wait_exit\r\n"
         ")\r\n"
         ":force_swap\r\n"
-        "timeout /t 1 /nobreak >NUL\r\n"
+        "ping -n 2 127.0.0.1 >NUL\r\n"
         "set /a MOVE_TRIES=0\r\n"
         ":try_backup\r\n"
         "if exist \"%BAK%\" del /f /q \"%BAK%\" >NUL 2>&1\r\n"
         "move /y \"%CUR%\" \"%BAK%\" >NUL 2>&1\r\n"
         "if errorlevel 1 (\r\n"
         "  set /a MOVE_TRIES+=1\r\n"
-        "  if %MOVE_TRIES% GEQ 12 goto abort_update\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
+        "  if %MOVE_TRIES% GEQ 30 goto abort_update\r\n"
+        "  ping -n 2 127.0.0.1 >NUL\r\n"
         "  goto try_backup\r\n"
         ")\r\n"
         "move /y \"%NEW%\" \"%CUR%\" >NUL 2>&1\r\n"
@@ -218,19 +433,51 @@ def launch_windows_self_update(
     current_exe: Path,
     new_exe: Path,
     pid: Optional[int] = None,
+    parent_pid: Optional[int] = None,
+    relaunch: bool = True,
 ) -> Path:
-    """Write and spawn the detached Windows self-replace script."""
+    """Write and spawn the detached PowerShell Windows self-replace script with a clean environment."""
     if sys.platform != "win32":
         raise RuntimeError("Automatic EXE self-replacement is only supported on Windows.")
-    script_text = build_windows_updater_script(current_exe, new_exe, pid or os.getpid())
-    script_path = Path(tempfile.gettempdir()) / f"pdfoverlay_updater_{os.getpid()}.bat"
-    script_path.write_text(script_text, encoding="utf-8")
 
-    creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+    child_pid = pid or os.getpid()
+    ppid = parent_pid if parent_pid is not None else os.getppid()
+    staging = default_update_staging_dir()
+    staging.mkdir(parents=True, exist_ok=True)
+    log_path = staging / "last_update.log"
+
+    ps1_text = build_windows_updater_ps1(
+        current_exe=current_exe,
+        new_exe=new_exe,
+        pid=child_pid,
+        parent_pid=ppid,
+        log_path=log_path,
+        relaunch=relaunch,
+    )
+    script_path = staging / f"pdfoverlay_updater_{child_pid}.ps1"
+    # UTF-8 with BOM ensures Windows PowerShell 5.1 reads Vietnamese / Unicode paths accurately!
+    script_path.write_text(ps1_text, encoding="utf-8-sig")
+
+    clean_env = _clean_relaunch_env()
+    creationflags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
-        ["cmd.exe", "/c", str(script_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+        ],
         creationflags=creationflags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         close_fds=True,
+        env=clean_env,
     )
     return script_path
 
@@ -381,14 +628,7 @@ class AppUpdateController(QObject):
     ) -> None:
         if self._closed or self._downloading:
             return
-        target_dir = dest_dir
-        if target_dir is None:
-            exe = current_exe_path()
-            target_dir = (
-                exe.parent
-                if exe is not None
-                else Path(tempfile.gettempdir()) / "PDFOverlayUpdate"
-            )
+        target_dir = dest_dir if dest_dir is not None else default_update_staging_dir()
         self._downloading = True
         self._cancel_event = threading.Event()
         self._pool.start(

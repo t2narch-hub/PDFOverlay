@@ -53,6 +53,7 @@ from .update_dialog import UpdateDialog, make_update_icon
 from .updater import (
     AppUpdateController,
     ReleaseInfo,
+    can_overwrite_exe,
     cleanup_old_update_artifacts,
     current_exe_path,
     current_version_label,
@@ -563,6 +564,7 @@ class MainWindow(QMainWindow):
         self._ui_settings = QSettings("PDFOverlayTool", "PDFOverlay")
         cleanup_old_update_artifacts()
         self._manual_update_check = False
+        self._is_restarting_for_update = False
         self.updater = AppUpdateController(parent=self)
         self.updater.update_available.connect(self._on_update_available)
         self.updater.up_to_date.connect(self._on_up_to_date)
@@ -3272,7 +3274,18 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _apply_staged_update(self, staged_exe_path: str) -> None:
-        """Confirm unsaved tabs, stop background jobs, launch Windows EXE swapper, and quit cleanly."""
+        """Confirm unsaved tabs, verify write access, launch Windows EXE swapper, and quit cleanly."""
+        exe = current_exe_path()
+        if exe is not None and sys.platform == "win32" and not can_overwrite_exe(exe):
+            QMessageBox.warning(
+                self,
+                "Folder Permission Required",
+                f"Cannot overwrite '{exe.name}' directly in:\n{exe.parent}\n\n"
+                "Please move PDFOverlayTool.exe to Desktop or Documents (writable folder), "
+                f"or replace it manually using the verified update file:\n{staged_exe_path}",
+            )
+            return
+
         if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.request_cancel()
             self._batch_worker.wait(3000)
@@ -3283,13 +3296,17 @@ class MainWindow(QMainWindow):
             if not self._confirm_close_tab(idx):
                 return
         self.doc_manager.close_all()
-        exe = current_exe_path()
         if exe is not None and sys.platform == "win32":
-            launch_windows_self_update(exe, Path(staged_exe_path))
+            self._is_restarting_for_update = True
             self.updater.shutdown()
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
+            launch_windows_self_update(exe, Path(staged_exe_path))
+            QTimer.singleShot(50, self._quit_for_update)
+
+    def _quit_for_update(self) -> None:
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     # --- Help & About Dialogs ---
 
@@ -3376,6 +3393,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self.updater.shutdown()
+        if self._is_restarting_for_update:
+            self.doc_manager.close_all()
+            super().closeEvent(event)
+            return
+
         running_batch = self._batch_worker is not None and self._batch_worker.isRunning()
         running_export = self._export_worker is not None and self._export_worker.isRunning()
         if running_batch or running_export:
