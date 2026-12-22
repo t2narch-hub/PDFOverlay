@@ -1183,9 +1183,10 @@ def test_layer_xclip_crop_and_export() -> None:
             for mode in ("vector_ocg", "raster_ocg"):
                 out_pdf = os.path.join(tmp, f"out_{mode}.pdf")
                 export_layered_pdf(
-                    layers=[layer],
-                    doc_manager=doc_mgr,
                     output_path=out_pdf,
+                    layers=[layer],
+                    dimensions=[],
+                    doc_manager=doc_mgr,
                     export_mode=mode,
                     dpi=150,
                     blend_mode="multiply",
