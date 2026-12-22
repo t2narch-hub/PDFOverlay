@@ -1258,6 +1258,8 @@ def test_layer_xclip_crop_and_export() -> None:
         win.canvas.delete_selected_clip()
         app.processEvents()
         assert not gui_layer.has_clip()
+        for t in win._tabs:
+            t.is_modified = False
         win.close()
 
 
