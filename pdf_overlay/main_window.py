@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -453,7 +454,7 @@ class ExportOptionsDialog(QDialog):
 
 
 class CalibrateScaleDialog(QDialog):
-    """Dialog for 2-point PDF-XChange-style scale calibration."""
+    """CADFlow-style 2-Point Scale (Calibrate 1:1) dialog with full float64 precision, mm/m units & Re-pick."""
 
     def __init__(
         self,
@@ -462,46 +463,203 @@ class CalibrateScaleDialog(QDialog):
         active_layer_name: str,
         is_active_ref: bool,
         parent=None,
+        *,
+        dist_sheet_pt: Optional[float] = None,
+        dist_local_pt: Optional[float] = None,
+        active_scale: Optional[float] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Calibrate Drawing Scale (2-Point)")
+        self.setWindowTitle("Scale by 2 Points — Calibrate 1:1")
         self.setModal(True)
-        self.resize(410, 210)
+        self.setMinimumWidth(470)
+
+        self._dist_sheet_pt = (
+            float(dist_sheet_pt)
+            if (dist_sheet_pt is not None and dist_sheet_pt > 1e-6)
+            else max(float(measured_paper_mm) / MM_PER_PT, 1e-6)
+        )
+        self._dist_local_pt = (
+            float(dist_local_pt)
+            if (dist_local_pt is not None and dist_local_pt > 1e-6)
+            else self._dist_sheet_pt
+        )
+        self._ref_scale = max(1e-6, float(ref_scale))
+        self._active_scale = max(1e-6, float(active_scale if active_scale is not None else ref_scale))
+        self._active_layer_name = active_layer_name
+        self._is_active_ref = bool(is_active_ref)
+        self._unit: str = "mm"
+        self._nearest_std: float = 100.0
+
+        self.selected_scale: Optional[float] = None
+        self.update_ref: bool = is_active_ref
+        self.repick_requested: bool = False
 
         layout = QVBoxLayout(self)
-        info = QLabel(
-            f"Measured distance on Reference sheet: <b>{measured_paper_mm:.4f} mm</b> (paper)<br>"
-            f"At current Reference scale (1:{ref_scale:g}): <b>{measured_paper_mm * ref_scale:.2f} mm</b> (real)"
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 14, 16, 14)
+
+        self.lbl_info = QLabel()
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setStyleSheet(
+            "background: #f3f4f6; padding: 8px 10px; border-radius: 6px; font-size: 12px; color: #1e293b;"
         )
-        info.setStyleSheet("background: #f3f4f6; padding: 8px; border-radius: 5px;")
-        layout.addWidget(info)
+        layout.addWidget(self.lbl_info)
 
-        form = QFormLayout()
+        # Real-world distance input + mm / m unit selector
+        input_row = QHBoxLayout()
+        input_row.setSpacing(8)
+        lbl_real = QLabel("Known real-world distance:")
+        lbl_real.setStyleSheet("font-weight: 600; color: #111827;")
+        input_row.addWidget(lbl_real)
+
         self.spn_real_mm = QDoubleSpinBox()
-        self.spn_real_mm.setRange(0.1, 10_000_000.0)
+        self.spn_real_mm.setRange(0.001, 10_000_000.0)
         self.spn_real_mm.setDecimals(1)
-        self.spn_real_mm.setSuffix(" mm")
-        self.spn_real_mm.setValue(max(100.0, round(measured_paper_mm * ref_scale, 0)))
-        form.addRow("Known real-world distance:", self.spn_real_mm)
-        layout.addLayout(form)
+        self.spn_real_mm.setMinimumWidth(145)
+        self.spn_real_mm.setStyleSheet("font-family: Consolas, monospace; font-size: 13px; font-weight: 600;")
+        input_row.addWidget(self.spn_real_mm, 1)
 
-        self.rad_ref = QRadioButton("Update Reference Drawing Scale (Exact 1:N for Dimensions & Reference)")
-        self.rad_layer = QRadioButton(f"Adjust Active Layer Fine Scale ('{active_layer_name}') to match distance")
+        self.cmb_unit = QComboBox()
+        self.cmb_unit.addItems(["mm", "m"])
+        self.cmb_unit.setFixedWidth(64)
+        self.cmb_unit.currentTextChanged.connect(self._on_unit_changed)
+        input_row.addWidget(self.cmb_unit)
+        layout.addLayout(input_row)
+
+        # Live exact 1:1 scale preview card
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview.setStyleSheet(
+            "font-family: Consolas, monospace; font-size: 11px; "
+            "background: #eff6ff; color: #1e3a8a; border: 1px solid #bfdbfe; "
+            "padding: 8px 10px; border-radius: 6px;"
+        )
+        layout.addWidget(self.lbl_preview)
+
+        # Target radio buttons (default = Active Layer when active != REF, matching Auto-Grid!)
+        self.rad_ref = QRadioButton("Apply to Reference Drawing Scale (1:N)")
+        self.rad_layer = QRadioButton(f"Apply to Active Layer Scale ('{active_layer_name}')")
         if is_active_ref:
             self.rad_ref.setChecked(True)
             self.rad_layer.setEnabled(False)
         else:
-            self.rad_ref.setChecked(True)
+            self.rad_layer.setChecked(True)
+        self.rad_ref.toggled.connect(self._on_target_changed)
         layout.addWidget(self.rad_ref)
         layout.addWidget(self.rad_layer)
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
+        # Action row: Re-pick | Cancel | Use 1:<nearest> | Apply Exact (1:N)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self.btn_repick = QPushButton("Re-pick 2 Points")
+        self.btn_repick.clicked.connect(self._on_repick)
+        btn_row.addWidget(self.btn_repick)
+
+        btn_row.addStretch()
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(self.btn_cancel)
+
+        self.btn_nearest = QPushButton("Use 1:100")
+        self.btn_nearest.clicked.connect(self._on_apply_nearest)
+        btn_row.addWidget(self.btn_nearest)
+
+        self.btn_exact = QPushButton("Apply Exact")
+        self.btn_exact.setDefault(True)
+        self.btn_exact.setStyleSheet(
+            "QPushButton { background: #1d4ed8; color: white; font-weight: 600; padding: 5px 12px; border-radius: 5px; border: none; }"
+            "QPushButton:hover { background: #1e40af; }"
+        )
+        self.btn_exact.clicked.connect(self._on_apply_exact)
+        btn_row.addWidget(self.btn_exact)
+        layout.addLayout(btn_row)
+
+        # Initialize value from active target's current scale
+        init_paper_mm = self._target_paper_pt() * MM_PER_PT
+        init_scale = self._ref_scale if self.rad_ref.isChecked() else self._active_scale
+        self.spn_real_mm.setValue(max(1.0, round(init_paper_mm * init_scale, 0)))
+        self.spn_real_mm.valueChanged.connect(self._update_preview)
+        self._update_preview()
+
+        # Select spinbox text on open so user can immediately type real dimension & press Enter
+        self.spn_real_mm.setFocus()
+        self.spn_real_mm.selectAll()
+
+    def _target_paper_pt(self) -> float:
+        return self._dist_sheet_pt if self.rad_ref.isChecked() else self._dist_local_pt
+
+    def _real_mm(self) -> float:
+        val = float(self.spn_real_mm.value())
+        return val * 1000.0 if self._unit == "m" else val
+
+    def _exact_scale(self) -> float:
+        pt = max(1e-6, self._target_paper_pt())
+        return max(1e-4, (self._real_mm() / pt) / MM_PER_PT)
+
+    def _on_unit_changed(self, new_unit: str) -> None:
+        if new_unit == self._unit:
+            return
+        real_mm = self._real_mm()
+        self._unit = new_unit
+        self.spn_real_mm.blockSignals(True)
+        if new_unit == "m":
+            self.spn_real_mm.setDecimals(3)
+            self.spn_real_mm.setValue(max(0.001, round(real_mm / 1000.0, 3)))
+        else:
+            self.spn_real_mm.setDecimals(1)
+            self.spn_real_mm.setValue(max(0.1, round(real_mm, 1)))
+        self.spn_real_mm.blockSignals(False)
+        self._update_preview()
+
+    def _on_target_changed(self) -> None:
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        is_ref = self.rad_ref.isChecked()
+        paper_mm = self._target_paper_pt() * MM_PER_PT
+        cur_scale = self._ref_scale if is_ref else self._active_scale
+        target_label = "Reference sheet" if is_ref else f"Active PDF '{self._active_layer_name}' (native paper)"
+        self.lbl_info.setText(
+            f"Measured on {target_label}: <b>{paper_mm:.4f} mm</b><br>"
+            f"At current scale ({_format_scale(cur_scale)}): <b>{paper_mm * cur_scale:.1f} mm</b>"
+        )
+
+        exact = self._exact_scale()
+        nearest = float(min(STANDARD_SCALES, key=lambda s: abs(s - exact)))
+        self._nearest_std = nearest
+
+        if is_ref:
+            line2 = f"Reference sheet & all calibrated layers will sync to 1 : {exact:.4f}"
+        else:
+            eff = exact / self._ref_scale
+            line2 = (
+                f"Overlay on REF ({_format_scale(self._ref_scale)}): {eff:.4f}×  →  "
+                f"1:1 real-world match (Dim reads {self._real_mm():.1f} mm)"
+            )
+        self.lbl_preview.setText(
+            f"Exact 1:1 scale:  1 : {exact:.4f}   |   Nearest standard: 1:{int(round(nearest))}\n{line2}"
+        )
+        self.btn_nearest.setText(f"Use 1:{int(round(nearest))}")
+        self.btn_exact.setText(f"Apply Exact (1:{exact:.4f})")
+
+    def _on_repick(self) -> None:
+        self.repick_requested = True
+        self.reject()
+
+    def _on_apply_nearest(self) -> None:
+        self.selected_scale = float(self._nearest_std)
+        self.update_ref = self.rad_ref.isChecked()
+        self.accept()
+
+    def _on_apply_exact(self) -> None:
+        self.selected_scale = float(self._exact_scale())
+        self.update_ref = self.rad_ref.isChecked()
+        self.accept()
 
     def get_result(self) -> Tuple[float, bool]:
-        return (self.spn_real_mm.value(), self.rad_ref.isChecked())
+        return (self._real_mm(), self.rad_ref.isChecked())
 
 
 class GridAutoScaleDialog(QDialog):
@@ -572,7 +730,7 @@ class GridAutoScaleDialog(QDialog):
             lay.addWidget(self.rad_layer)
 
             row = QHBoxLayout()
-            btn_calib = QPushButton("Manual Calib (C)")
+            btn_calib = QPushButton("Scale 2-Pt (C)")
             btn_calib.clicked.connect(self._on_manual)
             row.addWidget(btn_calib)
             row.addStretch()
@@ -601,7 +759,7 @@ class GridAutoScaleDialog(QDialog):
             lbl.setWordWrap(True)
             lay.addWidget(lbl)
 
-            tip = QLabel("Use Calib (C) to snap directly onto any grid line, bubble intersection, or dim tick.")
+            tip = QLabel("Use Scale 2-Pt (C) to pick 2 known points (grid line, bubble intersection, or dim tick) and calibrate 1:1.")
             tip.setWordWrap(True)
             tip.setStyleSheet("color: #475569; font-size: 11px;")
             lay.addWidget(tip)
@@ -610,7 +768,7 @@ class GridAutoScaleDialog(QDialog):
             row.addStretch()
             btn_cancel = QPushButton("Cancel")
             btn_cancel.clicked.connect(self.reject)
-            btn_calib = QPushButton("Open Calib (C)")
+            btn_calib = QPushButton("Scale 2-Pt (C)")
             btn_calib.setDefault(True)
             btn_calib.clicked.connect(self._on_manual)
             row.addWidget(btn_cancel)
@@ -1508,7 +1666,12 @@ class MainWindow(QMainWindow):
         add_tool("dim_perimeter", "Perim (P)", "P", "Perimeter Polyline (P): Click vertices, Right-click/Enter to finish")
         add_tool("dim_area", "Area (A)", "A", "Polygon Area (A): Click corners, Right-click/Enter to close")
         add_tool("add_text", "Text (T)", "T", "Add Quick Text Note (T): Click on drawing to place text (font, size, boundary, background)")
-        add_tool("calibrate_scale", "Calib (C)", "C", "Calibrate Scale (C): Click 2 known points and enter real distance in mm")
+        add_tool(
+            "calibrate_scale",
+            "Scale 2-Pt (C)",
+            "C",
+            "Scale by 2 Points (C): Pick 2 known points on the active/reference PDF and enter real distance (mm/m) to calibrate exact 1:1 scale (Hold Shift for Ortho H/V)",
+        )
 
         self.btn_auto_grid = QPushButton("Auto-Grid")
         self.btn_auto_grid.setToolTip(
@@ -2778,42 +2941,110 @@ class MainWindow(QMainWindow):
         self._mark_modified(True)
         self.set_status("Cleared all measurements and text notes.")
 
-    def _on_calibration_picked(self, dist_sheet_pt: float) -> None:
+    def apply_calibrated_scale(
+        self,
+        target: LayerModel,
+        new_scale: float,
+        *,
+        update_ref: bool,
+        pivot_local: Optional[Tuple[float, float]] = None,
+        source_label: str = "Scale 2-Pt",
+    ) -> bool:
+        """Apply calibrated 1:N scale to either Reference or Active layer with full float64 precision & Undo."""
         ref = self.canvas.get_ref_layer()
-        active = self.canvas.get_active_layer()
+        if ref is None or new_scale <= 0:
+            return False
+
+        is_ref_target = update_ref or (target.id == ref.id)
+        layer_to_edit = ref if is_ref_target else target
+        if layer_to_edit.locked:
+            self.set_status(
+                f"Layer '{layer_to_edit.layer_name}' is LOCKED — unlock it in the sidebar to change scale."
+            )
+            return False
+
+        old_snap = layer_to_edit.transform_snapshot()
+        if is_ref_target:
+            ref.drawing_scale = float(new_scale)
+            ref.manual_scale_pct = 100.0
+            self._on_canvas_layer_transformed(ref.id, old_snap)
+            self.canvas.update()
+            self.set_status(
+                f"{source_label}: Reference Scale calibrated to Exact 1:{ref.drawing_scale:.4f} "
+                f"(all layers & dimensions synced 1:1)."
+            )
+            return True
+
+        p1_sheet_before: Optional[Tuple[float, float]] = None
+        if pivot_local is not None:
+            p1_sheet_before = target.local_to_sheet(pivot_local[0], pivot_local[1], ref.drawing_scale)
+
+        target.drawing_scale = float(new_scale)
+        target.manual_scale_pct = 100.0
+
+        if pivot_local is not None and p1_sheet_before is not None:
+            p1_sheet_after = target.local_to_sheet(pivot_local[0], pivot_local[1], ref.drawing_scale)
+            target.dx_mm += (p1_sheet_before[0] - p1_sheet_after[0]) * MM_PER_PT
+            target.dy_mm += (p1_sheet_before[1] - p1_sheet_after[1]) * MM_PER_PT
+
+        self._on_canvas_layer_transformed(target.id, old_snap)
+        self.canvas.update()
+        eff = target.effective_scale(ref.drawing_scale)
+        self.set_status(
+            f"{source_label}: '{target.layer_name}' calibrated to Exact 1:{target.drawing_scale:.4f} "
+            f"({eff:.4f}× vs REF {_format_scale(ref.drawing_scale)} — 1:1 real-world match)."
+        )
+        return True
+
+    def _on_calibration_picked(
+        self, p1_sx: float, p1_sy: float, p2_sx: float, p2_sy: float
+    ) -> None:
+        ref = self.canvas.get_ref_layer()
+        active = self.canvas.get_active_layer() or ref
         if ref is None or active is None:
             return
 
-        measured_paper_mm = dist_sheet_pt * MM_PER_PT
-        dlg = CalibrateScaleDialog(
-            measured_paper_mm=measured_paper_mm,
-            ref_scale=ref.drawing_scale,
-            active_layer_name=active.layer_name,
-            is_active_ref=(active.id == ref.id),
-            parent=self,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            real_mm, update_ref = dlg.get_result()
-            if dist_sheet_pt > 1e-6 and real_mm > 0:
-                if update_ref:
-                    # Full float64 precision (no 3-decimal rounding!) so measuring the calibrated span
-                    # yields exact real_mm (e.g. 9000.000 mm, never 8999.999 mm).
-                    new_scale = (real_mm / dist_sheet_pt) / MM_PER_PT
-                    ref.drawing_scale = new_scale
-                    self.layer_panel.rebuild(self.layers, self.active_layer_id)
-                    self.canvas.update()
-                    self._mark_modified(True)
-                    self.set_status(f"Calibrated Reference Scale to Exact 1:{new_scale:.4f}")
-                else:
-                    desired_sheet_pt = (real_mm / ref.drawing_scale) / MM_PER_PT
-                    factor = desired_sheet_pt / dist_sheet_pt
-                    old_snap = active.transform_snapshot()
-                    active.manual_scale_pct = active.manual_scale_pct * factor
-                    self._on_canvas_layer_transformed(active.id, old_snap)
-                    self.canvas.update()
-                    self.set_status(
-                        f"Calibrated '{active.layer_name}' Fine Scale to Exact {active.manual_scale_pct:.4f}%"
-                    )
+        dist_sheet_pt = math.hypot(p2_sx - p1_sx, p2_sy - p1_sy)
+        if dist_sheet_pt <= 1e-6:
+            return
+
+        p1_loc = active.sheet_to_local(p1_sx, p1_sy, ref.drawing_scale)
+        p2_loc = active.sheet_to_local(p2_sx, p2_sy, ref.drawing_scale)
+        dist_local_pt = math.hypot(p2_loc[0] - p1_loc[0], p2_loc[1] - p1_loc[1])
+
+        self.canvas.set_calib_preview((p1_sx, p1_sy), (p2_sx, p2_sy))
+        try:
+            dlg = CalibrateScaleDialog(
+                measured_paper_mm=dist_local_pt * MM_PER_PT,
+                ref_scale=ref.drawing_scale,
+                active_layer_name=active.layer_name,
+                is_active_ref=(active.id == ref.id),
+                dist_sheet_pt=dist_sheet_pt,
+                dist_local_pt=dist_local_pt,
+                active_scale=active.drawing_scale,
+                parent=self,
+            )
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self.canvas.set_calib_preview(None, None)
+
+        if dlg.repick_requested:
+            self.set_active_tool("calibrate_scale")
+            self.set_status(
+                f"Scale 2-Pt ('{active.layer_name}'): Re-pick Point 1 (Hold Shift for Ortho H/V · Esc to cancel)."
+            )
+            return
+
+        if accepted and dlg.selected_scale is not None and dlg.selected_scale > 0:
+            applied = self.apply_calibrated_scale(
+                active,
+                float(dlg.selected_scale),
+                update_ref=bool(dlg.update_ref),
+                pivot_local=p1_loc,
+                source_label="Scale 2-Pt",
+            )
+            if applied:
+                self.set_active_tool("pan")
 
     def run_auto_scale_by_grid(self) -> None:
         """Detect construction grid lines & bay dimensions on active/ref layer for 1-click Exact scale."""
@@ -2836,22 +3067,13 @@ class MainWindow(QMainWindow):
         self.canvas.set_grid_overlay(None, None)
 
         if accepted and dlg.selected_scale and dlg.selected_scale > 0:
-            if dlg.update_ref or target.id == ref.id:
-                ref.drawing_scale = float(dlg.selected_scale)
-                self.layer_panel.rebuild(self.layers, self.active_layer_id)
-                self.canvas.sync_anchored_dimensions()
-                self.canvas.update()
-                self._mark_modified(True)
-                self.set_status(f"Auto-Grid calibrated Reference Scale to Exact 1:{ref.drawing_scale:.4f}")
-            else:
-                old_snap = target.transform_snapshot()
-                target.drawing_scale = float(dlg.selected_scale)
-                target.manual_scale_pct = 100.0
-                self._on_canvas_layer_transformed(target.id, old_snap)
-                self.canvas.update()
-                self.set_status(
-                    f"Auto-Grid calibrated '{target.layer_name}' Scale to Exact 1:{target.drawing_scale:.4f}"
-                )
+            self.apply_calibrated_scale(
+                target,
+                float(dlg.selected_scale),
+                update_ref=bool(dlg.update_ref or target.id == ref.id),
+                pivot_local=None,
+                source_label="Auto-Grid",
+            )
         elif dlg.manual_calib_requested:
             self.set_active_tool("calibrate_scale")
 

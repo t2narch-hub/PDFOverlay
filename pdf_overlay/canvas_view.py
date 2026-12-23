@@ -43,6 +43,15 @@ def _apply_ortho(p1: Tuple[float, float], p2: Tuple[float, float]) -> Tuple[floa
     return (p1[0] + proj * ux, p1[1] + proj * uy)
 
 
+def _apply_ortho_hv(
+    p1: Tuple[float, float], p2: Tuple[float, float]
+) -> Tuple[Tuple[float, float], str]:
+    """Pure AutoCAD H/V Ortho Lock: preserves snapped coordinate on the free axis."""
+    if abs(p2[0] - p1[0]) >= abs(p2[1] - p1[1]):
+        return (p2[0], p1[1]), "H"
+    return (p1[0], p2[1]), "V"
+
+
 def _point_to_seg_dist(
     px: float, py: float, x1: float, y1: float, x2: float, y2: float
 ) -> float:
@@ -106,7 +115,7 @@ class OverlayCanvasView(QWidget):
     dim_selection_changed = Signal(object)  # DimensionItem or None
     text_place_requested = Signal(float, float)  # (sheet_x, sheet_y)
     text_edit_requested = Signal(str)  # note_id
-    calibration_picked = Signal(float)  # measured distance in sheet PDF points
+    calibration_picked = Signal(float, float, float, float)  # (p1_sx, p1_sy, p2_sx, p2_sy) in sheet pt
     tool_reset_requested = Signal()
     layer_clip_committed = Signal(str, dict, dict)  # (layer_id, old_clip_snap, new_clip_snap)
     clip_layer_selected = Signal(str)  # layer_id
@@ -189,6 +198,7 @@ class OverlayCanvasView(QWidget):
         self._cursor_sheet: Tuple[float, float] = (0.0, 0.0)
         self._current_snap: Optional[SnapResult] = None
         self._grid_overlay: Optional[Tuple[Any, LayerModel]] = None  # (GridDetectionResult, LayerModel)
+        self._calib_preview_pts: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
 
         # Multi-step tool buffers
         self._align_points: List[Tuple[float, float]] = []
@@ -199,6 +209,14 @@ class OverlayCanvasView(QWidget):
 
     def set_grid_overlay(self, result: Any, layer: Optional[LayerModel] = None) -> None:
         self._grid_overlay = (result, layer) if (result is not None and layer is not None) else None
+        self.update()
+
+    def set_calib_preview(
+        self,
+        p1: Optional[Tuple[float, float]] = None,
+        p2: Optional[Tuple[float, float]] = None,
+    ) -> None:
+        self._calib_preview_pts = (p1, p2) if (p1 is not None and p2 is not None) else None
         self.update()
 
     # --- Reference sheet helpers ---
@@ -537,8 +555,8 @@ class OverlayCanvasView(QWidget):
             return "[Area] Click polygon vertices (Hold Shift for Ortho) • Right-Click / Double-Click / Enter to close"
         if self.tool == "calibrate_scale":
             if not self._dim_points:
-                return "[Calibrate Scale] Click 1st point of a known dimension"
-            return "[Calibrate Scale] Click 2nd point of the known dimension (Hold Shift for Ortho)"
+                return f"[Scale 2-Pt] '{aname}' — Pick Point 1 (OSNAP active · Middle-drag Pan · Esc to cancel)"
+            return f"[Scale 2-Pt] '{aname}' — Pick Point 2 (Hold Shift for Ortho H/V · Middle-drag Pan · Esc to cancel)"
         if self.tool == "add_text":
             return "[Quick Text] Click anywhere on the drawing to place a text note • Esc to return"
         return ""
@@ -620,8 +638,10 @@ class OverlayCanvasView(QWidget):
             pt = self._cursor_sheet
 
         if modifiers & Qt.KeyboardModifier.ShiftModifier:
-            if (
-                self.tool in ("dim_distance", "dim_perimeter", "dim_area", "calibrate_scale")
+            if self.tool == "calibrate_scale" and self._dim_points:
+                pt, _ = _apply_ortho_hv(self._dim_points[-1], pt)
+            elif (
+                self.tool in ("dim_distance", "dim_perimeter", "dim_area")
                 and self._dim_points
                 and not self._dim_placing_offset
             ):
@@ -1321,7 +1341,19 @@ class OverlayCanvasView(QWidget):
                 self.update()
                 return
 
+        if key == Qt.Key.Key_Shift and (
+            self._dim_points or self._crop_poly_pts or self.tool == "calibrate_scale"
+        ):
+            self.update()
+
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Shift and (
+            self._dim_points or self._crop_poly_pts or self.tool == "calibrate_scale"
+        ):
+            self.update()
+        super().keyReleaseEvent(event)
 
     # --- Alignment handlers ---
 
@@ -1541,6 +1573,11 @@ class OverlayCanvasView(QWidget):
     def _handle_calibrate_click(self, pt: Tuple[float, float]) -> None:
         if not self._dim_points:
             self._dim_points = [pt]
+            active = self.get_active_layer() or self.get_ref_layer()
+            aname = active.layer_name if active else "layer"
+            self.status_message.emit(
+                f"Scale 2-Pt ('{aname}'): Point 1 picked — Pick Point 2 (Hold Shift for Ortho H/V · Esc to cancel)."
+            )
             self.update()
         else:
             p1 = self._dim_points[0]
@@ -1548,7 +1585,9 @@ class OverlayCanvasView(QWidget):
             self._dim_points.clear()
             self.update()
             if dist_pt > 0.5:
-                self.calibration_picked.emit(dist_pt)
+                self.calibration_picked.emit(p1[0], p1[1], pt[0], pt[1])
+            else:
+                self.status_message.emit("Scale 2-Pt cancelled: points are too close together.")
 
     def delete_selected_dimension(self) -> None:
         if not self.selected_dim_id:
@@ -1706,6 +1745,9 @@ class OverlayCanvasView(QWidget):
         # Draw Construction Grid detection preview overlay when Auto-Grid dialog is open
         if self._grid_overlay is not None:
             self._paint_grid_overlay(painter, ref_scale)
+
+        # Draw crisp screen-space Scale 2-Pt measurement & Ortho H/V badge
+        self._paint_scale_2pt_hud(painter, ref_scale)
 
         # Draw crisp OSNAP marker
         self._paint_snap_marker(painter)
@@ -2076,9 +2118,29 @@ class OverlayCanvasView(QWidget):
 
         elif self.tool == "calibrate_scale" and len(self._dim_points) == 1:
             p1 = self._dim_points[0]
-            painter.setPen(QPen(QColor("#0284c7"), 1.6 * inv_z, Qt.PenStyle.DashLine))
+            mods = QApplication.keyboardModifiers()
+            shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            line_col = QColor("#f59e0b") if shift_held else QColor("#0284c7")
+            if shift_held:
+                # Subtle infinite Ortho H/V guide line through Point 1
+                sw, sh = self.get_sheet_size()
+                guide_pen = QPen(QColor(245, 158, 11, 120), 1.0 * inv_z, Qt.PenStyle.DotLine)
+                painter.setPen(guide_pen)
+                if abs(cur_pt[0] - p1[0]) >= abs(cur_pt[1] - p1[1]):
+                    painter.drawLine(QPointF(-200.0, p1[1]), QPointF(sw + 200.0, p1[1]))
+                else:
+                    painter.drawLine(QPointF(p1[0], -200.0), QPointF(p1[0], sh + 200.0))
+            painter.setPen(QPen(line_col, 2.0 * inv_z, Qt.PenStyle.SolidLine if shift_held else Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(*p1), QPointF(*cur_pt))
             self._draw_cross_pin(painter, p1[0], p1[1], QColor("#0284c7"), inv_z)
+            self._draw_cross_pin(painter, cur_pt[0], cur_pt[1], line_col, inv_z)
+
+        elif self._calib_preview_pts is not None:
+            p1, p2 = self._calib_preview_pts
+            painter.setPen(QPen(QColor("#0284c7"), 2.2 * inv_z, Qt.PenStyle.SolidLine))
+            painter.drawLine(QPointF(*p1), QPointF(*p2))
+            self._draw_cross_pin(painter, p1[0], p1[1], QColor("#0284c7"), inv_z)
+            self._draw_cross_pin(painter, p2[0], p2[1], QColor("#10b981"), inv_z)
 
     def _draw_cross_pin(self, painter: QPainter, x: float, y: float, color: QColor, inv_z: float) -> None:
         r = 6.0 * inv_z
@@ -2086,6 +2148,64 @@ class OverlayCanvasView(QWidget):
         painter.drawLine(QPointF(x - r, y), QPointF(x + r, y))
         painter.drawLine(QPointF(x, y - r), QPointF(x, y + r))
         painter.drawEllipse(QPointF(x, y), r * 0.65, r * 0.65)
+
+    def _paint_scale_2pt_hud(self, painter: QPainter, ref_scale: float) -> None:
+        """Screen-space pill displaying live native paper mm & ORTHO H/V badge during Scale 2-Pt."""
+        p1: Optional[Tuple[float, float]] = None
+        p2: Optional[Tuple[float, float]] = None
+        ortho_axis: Optional[str] = None
+
+        if self._calib_preview_pts is not None:
+            p1, p2 = self._calib_preview_pts
+        elif self.tool == "calibrate_scale" and len(self._dim_points) == 1:
+            p1 = self._dim_points[0]
+            mods = QApplication.keyboardModifiers()
+            raw_pt = (
+                (self._current_snap.sheet_x, self._current_snap.sheet_y)
+                if self._current_snap is not None
+                else self._cursor_sheet
+            )
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                p2, ortho_axis = _apply_ortho_hv(p1, raw_pt)
+            else:
+                p2 = raw_pt
+        else:
+            return
+
+        if p1 is None or p2 is None:
+            return
+
+        target = self.get_active_layer() or self.get_ref_layer()
+        if target is not None:
+            lp1 = target.sheet_to_local(p1[0], p1[1], ref_scale)
+            lp2 = target.sheet_to_local(p2[0], p2[1], ref_scale)
+            paper_mm = math.hypot(lp2[0] - lp1[0], lp2[1] - lp1[1]) * MM_PER_PT
+        else:
+            paper_mm = math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * MM_PER_PT
+
+        sp1 = self.sheet_to_screen(p1[0], p1[1])
+        sp2 = self.sheet_to_screen(p2[0], p2[1])
+        mx = (sp1.x() + sp2.x()) * 0.5
+        my = (sp1.y() + sp2.y()) * 0.5 - 20.0
+
+        label = f"{paper_mm:.2f} mm"
+        if ortho_axis:
+            label = f"{label}  ·  ORTHO {ortho_axis}"
+
+        painter.save()
+        font = QFont("Consolas", 9, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(label) + 16
+        th = fm.height() + 8
+        pill = QRectF(mx - tw * 0.5, my - th * 0.5, tw, th)
+        border_col = QColor("#f59e0b") if ortho_axis else QColor("#38bdf8")
+        painter.setBrush(QColor(15, 23, 42, 230))
+        painter.setPen(QPen(border_col, 1.3))
+        painter.drawRoundedRect(pill, 6, 6)
+        painter.setPen(QColor("#fef3c7") if ortho_axis else QColor("#e0f2fe"))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
 
     def _paint_grid_overlay(self, painter: QPainter, ref_scale: float) -> None:
         if self._grid_overlay is None:

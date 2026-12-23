@@ -227,6 +227,7 @@ class LayerCardWidget(QFrame):
         for s in STANDARD_SCALES:
             self.cmb_scale.addItem(_format_scale(s), s)
         self.cmb_scale.setCurrentText(_format_scale(layer.drawing_scale))
+        self._update_scale_tooltip()
         self.cmb_scale.currentTextChanged.connect(self._on_scale_changed)
         r2.addWidget(self.cmb_scale)
 
@@ -486,6 +487,18 @@ class LayerCardWidget(QFrame):
                 f"QPushButton {{ background: {self.layer.color}; border: 1px solid #6b7280; border-radius: 4px; }}"
             )
 
+    def _update_scale_tooltip(self) -> None:
+        base_tip = (
+            "Drawing scale of this PDF (e.g. 1:50, 1:100, 1:200).\n"
+            "Automatically normalizes this layer to match the Reference layer's scale."
+        )
+        if abs(self.layer.drawing_scale - round(self.layer.drawing_scale)) > 1e-4:
+            self.cmb_scale.setToolTip(
+                f"Exact calibrated scale: 1 : {self.layer.drawing_scale:.6f}\n{base_tip}"
+            )
+        else:
+            self.cmb_scale.setToolTip(base_tip)
+
     def _update_eff_label(self) -> None:
         eff = self.layer.effective_scale(self.ref_scale)
         self.lbl_eff.setText(f"{eff:.3f}×")
@@ -516,6 +529,10 @@ class LayerCardWidget(QFrame):
             self._update_color_button()
             if self.edit_name.text() != self.layer.layer_name:
                 self.edit_name.setText(self.layer.layer_name)
+            formatted_scale = _format_scale(self.layer.drawing_scale)
+            if self.cmb_scale.currentText() != formatted_scale:
+                self.cmb_scale.setCurrentText(formatted_scale)
+            self._update_scale_tooltip()
             if abs(self.spn_dx.value() - self.layer.dx_mm) > 1e-4:
                 self.spn_dx.setValue(self.layer.dx_mm)
             if abs(self.spn_dy.value() - self.layer.dy_mm) > 1e-4:
@@ -580,10 +597,13 @@ class LayerCardWidget(QFrame):
     def _on_scale_changed(self, text: str) -> None:
         if self._updating:
             return
+        if text.strip() == _format_scale(self.layer.drawing_scale):
+            return
         val = _parse_scale_text(text)
         if val is not None and val > 0:
             self.layer.drawing_scale = val
             self.layer.manual_scale_pct = 100.0
+            self._update_scale_tooltip()
             self._update_eff_label()
             self.changed.emit(self.layer.id, False)
 

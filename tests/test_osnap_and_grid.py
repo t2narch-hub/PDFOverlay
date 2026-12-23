@@ -245,3 +245,153 @@ def test_pdfoverlay_grid_dialog_and_f3_smoke(tmp_path: Path) -> None:
     dlg_empty = GridAutoScaleDialog(GridDetectionResult(), "Blank", is_target_ref=True)
     assert dlg_empty.manual_calib_requested is False
     dlg_empty.close()
+
+
+def test_scale_2pt_ortho_dialog_exact_math_pivot_and_sidebar_sync(tmp_path: Path) -> None:
+    """End-to-end test of CADFlow-style Scale by 2 Points (C) in PDFOverlay."""
+    from PySide6.QtWidgets import QApplication
+
+    from pdf_overlay.canvas_view import _apply_ortho_hv
+    from pdf_overlay.main_window import CalibrateScaleDialog, MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # 1. Pure AutoCAD H/V Ortho Lock preserves snapped coordinate on free axis
+    pt_h, ax_h = _apply_ortho_hv((100.0, 200.0), (260.0, 240.0))
+    assert ax_h == "H" and pt_h == (260.0, 200.0)
+    pt_v, ax_v = _apply_ortho_hv((100.0, 200.0), (130.0, 390.0))
+    assert ax_v == "V" and pt_v == (100.0, 390.0)
+
+    # 2. Dialog math: SK-159 native 78.06 mm span representing 6322 mm real, REF=1:200, Active=1:50 (0.25x)
+    dist_local_pt = 78.06 / MM_PER_PT
+    dist_sheet_pt = dist_local_pt * (50.0 / 200.0)
+    dlg = CalibrateScaleDialog(
+        measured_paper_mm=78.06,
+        ref_scale=200.0,
+        active_layer_name="SK-159 PUDO",
+        is_active_ref=False,
+        dist_sheet_pt=dist_sheet_pt,
+        dist_local_pt=dist_local_pt,
+        active_scale=50.0,
+    )
+    # Defaults to Active Layer (not Reference!)
+    assert dlg.rad_layer.isChecked() is True
+    assert dlg.rad_ref.isChecked() is False
+
+    # Enter 6322 mm -> Exact 1:80.9890, nearest standard 1:75
+    dlg.spn_real_mm.setValue(6322.0)
+    expected_exact = (6322.0 / dist_local_pt) / MM_PER_PT
+    assert abs(dlg._exact_scale() - expected_exact) < 1e-9
+    assert dlg._nearest_std == 75.0
+    assert "Use 1:75" in dlg.btn_nearest.text()
+
+    # Switch unit mm -> m (6.322 m) keeps identical exact scale!
+    dlg.cmb_unit.setCurrentText("m")
+    assert abs(dlg.spn_real_mm.value() - 6.322) < 1e-4
+    assert abs(dlg._exact_scale() - expected_exact) < 1e-6
+
+    # Apply Exact preserves full float64 precision
+    dlg._on_apply_exact()
+    assert dlg.selected_scale is not None
+    assert abs(dlg.selected_scale - expected_exact) < 1e-6
+    assert dlg.update_ref is False
+
+    # Re-pick sets repick_requested flag
+    dlg2 = CalibrateScaleDialog(
+        measured_paper_mm=78.06,
+        ref_scale=200.0,
+        active_layer_name="SK-159 PUDO",
+        is_active_ref=False,
+        dist_sheet_pt=dist_sheet_pt,
+        dist_local_pt=dist_local_pt,
+        active_scale=50.0,
+    )
+    dlg2._on_repick()
+    assert dlg2.repick_requested is True
+    dlg.close()
+    dlg2.close()
+
+    # 3. Full MainWindow integration: native 1:1 calibration, Point-1 anchor pivot, sidebar sync, REF change & Undo
+    pdf_ref = tmp_path / "ref_200.pdf"
+    pdf_act = tmp_path / "sk159.pdf"
+    for p in (pdf_ref, pdf_act):
+        d = fitz.open()
+        d.new_page(width=842.0, height=595.0)
+        d.save(str(p))
+        d.close()
+
+    win = MainWindow()
+    try:
+        win.load_pdf_files([str(pdf_ref), str(pdf_act)])
+        assert len(win.layers) == 2
+        ref_layer = win.layers[0]
+        act_layer = win.layers[1]
+        ref_layer.drawing_scale = 200.0
+        act_layer.drawing_scale = 50.0
+        act_layer.dx_mm = 30.0
+        act_layer.dy_mm = 20.0
+        win.active_layer_id = act_layer.id
+        win.canvas.active_layer_id = act_layer.id
+        win.layer_panel.rebuild(win.layers, win.active_layer_id)
+
+        p1_loc = (120.0, 180.0)
+        p2_loc = (120.0 + dist_local_pt, 180.0)
+        p1_sheet_before = act_layer.local_to_sheet(*p1_loc, ref_layer.drawing_scale)
+        p2_sheet_before = act_layer.local_to_sheet(*p2_loc, ref_layer.drawing_scale)
+
+        # Exercise Scale 2-Pt preview & screen-space HUD pill paint path
+        win.canvas.set_calib_preview(p1_sheet_before, p2_sheet_before)
+        _ = win.canvas.grab()
+        win.canvas.set_calib_preview(None, None)
+
+        ok = win.apply_calibrated_scale(
+            act_layer,
+            expected_exact,
+            update_ref=False,
+            pivot_local=p1_loc,
+            source_label="Scale 2-Pt",
+        )
+        assert ok is True
+        assert abs(act_layer.drawing_scale - expected_exact) < 1e-9
+        assert act_layer.manual_scale_pct == 100.0
+
+        # Point 1 stays pinned at the exact same sheet position!
+        p1_sheet_after = act_layer.local_to_sheet(*p1_loc, ref_layer.drawing_scale)
+        assert math.hypot(p1_sheet_after[0] - p1_sheet_before[0], p1_sheet_after[1] - p1_sheet_before[1]) < 1e-4
+
+        # Measuring P1 <-> P2 on sheet yields exact 6322.000 mm at REF 1:200!
+        p2_sheet_after = act_layer.local_to_sheet(*p2_loc, ref_layer.drawing_scale)
+        dim = DimensionItem(
+            id="D_check",
+            kind="distance",
+            points=[p1_sheet_after, p2_sheet_after],
+            unit="mm",
+            precision=3,
+        )
+        assert dim.format_value(ref_layer.drawing_scale) == "6322.000 mm"
+
+        # Sidebar Scale combobox & effective badge synced immediately!
+        card_act = win.layer_panel._cards[act_layer.id]
+        assert card_act.cmb_scale.currentText() == "1:80.99"
+        assert card_act.lbl_eff.text() == f"{expected_exact / 200.0:.3f}×"
+
+        # Changing REF scale later in sidebar (1:200 -> 1:100) keeps 1:1 real-world match automatically!
+        ref_layer.drawing_scale = 100.0
+        win._on_layer_changed(ref_layer.id, False)
+        p1_s2 = act_layer.local_to_sheet(*p1_loc, ref_layer.drawing_scale)
+        p2_s2 = act_layer.local_to_sheet(*p2_loc, ref_layer.drawing_scale)
+        dim2 = DimensionItem(id="D_check2", kind="distance", points=[p1_s2, p2_s2], unit="mm", precision=3)
+        assert dim2.format_value(ref_layer.drawing_scale) == "6322.000 mm"
+        assert card_act.lbl_eff.text() == f"{expected_exact / 100.0:.3f}×"
+
+        # Undo restores SK-159 back to 1:50 & syncs sidebar back to 1:50!
+        win.undo()
+        assert abs(act_layer.drawing_scale - 50.0) < 1e-6
+        assert card_act.cmb_scale.currentText() == "1:50"
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
+
