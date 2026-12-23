@@ -168,3 +168,9 @@ PDFOverlay/
 └── tests/
     └── test_engine.py            # Automated tests (OSNAP, nested OCG, Batch Overlay, GUI)
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
