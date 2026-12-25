@@ -314,14 +314,20 @@ def _join_segments_into_polylines(
         return (int(round(p[0] * inv_tol)), int(round(p[1] * inv_tol)))
 
     adj: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    seen_edges: set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
     clean_segs: List[Tuple[Point2D, Point2D]] = []
     for a, b in segments:
         if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6:
             continue
+        ka, kb = _key(a), _key(b)
+        edge_key = (ka, kb) if ka <= kb else (kb, ka)
+        if edge_key in seen_edges:
+            continue
+        seen_edges.add(edge_key)
         idx = len(clean_segs)
         clean_segs.append((a, b))
-        adj[_key(a)].append(idx)
-        adj[_key(b)].append(idx)
+        adj[ka].append(idx)
+        adj[kb].append(idx)
 
     used = [False] * len(clean_segs)
     chains: List[Tuple[List[Point2D], bool]] = []
