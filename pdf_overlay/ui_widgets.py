@@ -26,10 +26,13 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QListView,
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStyledItemDelegate,
     QTabBar,
     QVBoxLayout,
@@ -992,3 +995,147 @@ class FloatingProgressCard(QFrame):
         elapsed = max(0.0, time.monotonic() - self._start_ts) if self._start_ts > 0 else 0.0
         self.hide()
         return elapsed
+
+
+class FlowLayout(QLayout):
+    """
+    Responsive left-to-right wrapping layout (CSS flex-wrap equivalent) for PySide6.
+    - Packs child items cleanly left-to-right and wraps overflow onto new rows automatically.
+    - Respects horizontal QSizePolicy.Expanding on items (e.g. Opacity slider group fills remaining row width).
+    - Vertically centers all items within each row and reports accurate heightForWidth() so
+      cards inside a QScrollArea never clip horizontally or leave stale vertical gaps.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None, h_spacing: int = 5, v_spacing: int = 5) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_space = int(h_spacing)
+        self._v_space = int(v_spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def __del__(self) -> None:
+        while self._items:
+            self.takeAt(0)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def horizontalSpacing(self) -> int:
+        return self._h_space
+
+    def verticalSpacing(self) -> int:
+        return self._v_space
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, int(width)), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        max_w = 0
+        max_h = 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            sz = item.minimumSize()
+            sh = item.sizeHint()
+            iw = sz.width() if sz.width() > 0 else sh.width()
+            ih = sz.height() if sz.height() > 0 else sh.height()
+            max_w = max(max_w, iw)
+            max_h = max(max_h, ih)
+        m = self.contentsMargins()
+        return QSize(max_w + m.left() + m.right(), max_h + m.top() + m.bottom())
+
+    def _is_h_expanding(self, item: QLayoutItem) -> bool:
+        w = item.widget()
+        if w is not None:
+            pol = w.sizePolicy().horizontalPolicy()
+            return pol in (QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        return bool(item.expandingDirections() & Qt.Orientation.Horizontal)
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        avail_w = max(1, eff.width())
+        hs = self._h_space
+        vs = self._v_space
+
+        visible_items: list[QLayoutItem] = []
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            visible_items.append(item)
+
+        if not visible_items:
+            return m.top() + m.bottom()
+
+        # Partition items into wrapped rows
+        lines: list[list[tuple[QLayoutItem, int, int]]] = []
+        cur_line: list[tuple[QLayoutItem, int, int]] = []
+        cur_w = 0
+        for item in visible_items:
+            sh = item.sizeHint()
+            iw = max(1, sh.width())
+            ih = max(1, sh.height())
+            needed = iw if not cur_line else (cur_w + hs + iw)
+            if cur_line and needed > avail_w:
+                lines.append(cur_line)
+                cur_line = [(item, iw, ih)]
+                cur_w = iw
+            else:
+                cur_line.append((item, iw, ih))
+                cur_w = needed
+        if cur_line:
+            lines.append(cur_line)
+
+        y = eff.y()
+        for line in lines:
+            line_h = max(ih for (_, _, ih) in line)
+            base_w = sum(iw for (_, iw, _) in line) + hs * (len(line) - 1)
+            extra = max(0, avail_w - base_w)
+            exp_indices = [i for i, (it, _, _) in enumerate(line) if self._is_h_expanding(it)]
+            per_exp = (extra // len(exp_indices)) if exp_indices else 0
+            rem_exp = (extra % len(exp_indices)) if exp_indices else 0
+
+            x = eff.x()
+            for i, (item, iw, ih) in enumerate(line):
+                w_final = iw
+                if i in exp_indices:
+                    idx_in_exp = exp_indices.index(i)
+                    w_final += per_exp + (1 if idx_in_exp < rem_exp else 0)
+                w_final = min(w_final, max(1, eff.right() - x + 1))
+                if not test_only:
+                    y_centered = y + max(0, (line_h - ih) // 2)
+                    item.setGeometry(QRect(x, y_centered, w_final, ih))
+                x += w_final + hs
+            y += line_h + vs
+
+        total_h = (y - vs - eff.y()) + m.top() + m.bottom()
+        return max(m.top() + m.bottom(), total_h)
+

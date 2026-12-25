@@ -141,11 +141,14 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
                 )
 
     # 3. SpinBox / DoubleSpinBox anti-text-clipping check
+    from PySide6.QtWidgets import QAbstractSpinBox
+
     for spn in list(root.findChildren(QSpinBox)) + list(root.findChildren(QDoubleSpinBox)):
         if not spn.isVisibleTo(root):
             continue
-        # Overhead: up/down buttons (~17px) + left/right padding (~9px) = 26px
-        min_overhead = 26
+        # Overhead: NoButtons spinboxes need ~8px padding; spinboxes with up/down arrows need ~26px
+        no_btns = spn.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+        min_overhead = 8 if no_btns else 26
         w = spn.width()
         samples = [spn.text()]
         if isinstance(spn, QDoubleSpinBox):
@@ -393,3 +396,91 @@ def test_fluent_combobox_popup_height_never_clips_last_row() -> None:
             t.is_modified = False
         win.close()
         app.processEvents()
+
+
+def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
+    """Verify default 400px sidebar, FlowLayout wrap down to 240px, zero right-border clipping, NoButtons inputs, and Opacity slider sync."""
+    from PySide6.QtWidgets import QAbstractSpinBox
+
+    app = _get_app()
+    win = MainWindow()
+    try:
+        win.resize(1460, 860)
+        win.show()
+        app.processEvents()
+
+        # Default startup sidebar width must be ~400px
+        left_w = win.main_splitter.sizes()[0]
+        assert 390 <= left_w <= 410, f"Expected default sidebar width ~400px, got {left_w}px"
+
+        l1 = LayerModel(
+            id="L1",
+            file_path="arch_ref.pdf",
+            base_name="arch_ref",
+            layer_name="Architectural details R1 [P.1]",
+            page_num=0,
+            page_count=4,
+            page_width_pt=841.89,
+            page_height_pt=595.28,
+            is_reference=True,
+            color="#e52521",
+            drawing_scale=100.0,
+        )
+        l2 = LayerModel(
+            id="L2",
+            file_path="mep_overlay.pdf",
+            base_name="mep_overlay",
+            layer_name="MEP_HVAC_Level02_RevC",
+            page_num=0,
+            page_count=1,
+            page_width_pt=841.89,
+            page_height_pt=595.28,
+            is_reference=False,
+            color="#0066ff",
+            drawing_scale=50.0,
+            opacity=75,
+        )
+        panel = win.layer_panel
+        panel.rebuild([l1, l2], active_layer_id="L1", dim_counts={"L2": 3})
+        app.processEvents()
+
+        card1 = panel._cards["L1"]
+        card2 = panel._cards["L2"]
+
+        # Verify X, Y, Angle, and Opacity spinboxes all have NoButtons (zero arrows)
+        for spn in (card1.spn_dx, card1.spn_dy, card1.spn_rot, card1.spn_op):
+            assert spn.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+
+        # Verify 2-way sync between Opacity slider & numeric spinbox
+        card2.sld_op.setValue(45)
+        app.processEvents()
+        assert card2.spn_op.value() == 45
+        card2.spn_op.setValue(85)
+        app.processEvents()
+        assert card2.sld_op.value() == 85
+
+        # Verify card fits cleanly inside viewport (zero 2px blue-border clipping) at 400px, 320px, and 240px!
+        heights = {}
+        for target_w in (400, 320, 240):
+            win.main_splitter.setSizes([target_w, 1460 - target_w])
+            app.processEvents()
+            app.processEvents()
+            vp_w = panel.scroll.viewport().width()
+            assert card1.width() <= vp_w - 4, (
+                f"At sidebar={target_w}px, card1.width()={card1.width()}px overflows viewport={vp_w}px (blue border cropped!)"
+            )
+            assert card2.width() <= vp_w - 4, (
+                f"At sidebar={target_w}px, card2.width()={card2.width()}px overflows viewport={vp_w}px (blue border cropped!)"
+            )
+            heights[target_w] = card1.height()
+
+        # Narrowing from 400px -> 240px must wrap controls onto extra rows (height grows cleanly)
+        assert heights[240] > heights[400], (
+            f"Expected FlowLayout to wrap controls when narrowed to 240px (h@400={heights[400]}, h@240={heights[240]})"
+        )
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
+
