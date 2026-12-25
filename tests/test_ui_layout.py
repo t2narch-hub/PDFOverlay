@@ -100,7 +100,7 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
                 )
 
     # 3. SpinBox / DoubleSpinBox anti-text-clipping check
-    for spn in root.findChildren((QSpinBox, QDoubleSpinBox)):
+    for spn in list(root.findChildren(QSpinBox)) + list(root.findChildren(QDoubleSpinBox)):
         if not spn.isVisibleTo(root):
             continue
         fm = QFontMetrics(spn.font())
