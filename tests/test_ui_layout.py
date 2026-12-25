@@ -1,0 +1,333 @@
+"""
+Automated Windows CI UI Layout Guard (pyside6-cad-ui-standards).
+
+Prevents regressions on Windows 100%-150% DPI displays:
+1. Zero raw QComboBox() / QMenu() widgets (100% unified FluentComboBox / FluentMenu).
+2. Zero QComboBox double-right-margin QSS trap (padding-right + ::drop-down).
+3. Zero clipped text on QComboBox, QSpinBox / QDoubleSpinBox, and text QPushButton
+   (measured with real QFontMetrics on the active platform font, including DemiBold checked state).
+4. Zero half-clipped bottom row inside FluentComboBox dropdown popups.
+5. Unified Swiss CAD Precision QScrollBar styling in both global QSS and combo popups.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import List, Tuple
+
+from PySide6.QtGui import QFont, QFontMetrics
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFontComboBox,
+    QMenu,
+    QPushButton,
+    QSpinBox,
+    QWidget,
+)
+
+from pdf_overlay.batch_dialog import BatchOverlayDialog
+from pdf_overlay.layer_panel import LayerCardWidget
+from pdf_overlay.main_window import (
+    CalibrateScaleDialog,
+    ExportOptionsDialog,
+    MainWindow,
+    QuickTextDialog,
+)
+from pdf_overlay.models import LayerModel, TextNoteItem
+from pdf_overlay.ui_widgets import (
+    FLUENT_COMBO_POPUP_QSS,
+    FluentComboBox,
+    FluentItemDelegate,
+    FluentMenu,
+)
+
+
+def _get_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
+    """Audit a live, laid-out QWidget tree and return a list of human-readable violations."""
+    errors: List[str] = []
+
+    # 1. All QComboBox (except QFontComboBox) must be FluentComboBox; all QMenu must be FluentMenu
+    for cb in root.findChildren(QComboBox):
+        if isinstance(cb, QFontComboBox):
+            continue
+        if not isinstance(cb, FluentComboBox):
+            errors.append(
+                f"[{label}] Raw QComboBox found (must be FluentComboBox): "
+                f"objectName={cb.objectName()!r}, items={[cb.itemText(i) for i in range(cb.count())]}"
+            )
+
+    for menu in root.findChildren(QMenu):
+        if not isinstance(menu, FluentMenu):
+            errors.append(
+                f"[{label}] Raw QMenu found (must be FluentMenu): "
+                f"title={menu.title()!r}, objectName={menu.objectName()!r}"
+            )
+
+    # 2. ComboBox anti-text-clipping check using real QFontMetrics
+    for cb in root.findChildren(QComboBox):
+        if isinstance(cb, QFontComboBox):
+            continue
+        if not cb.isVisibleTo(root):
+            continue
+        fm = QFontMetrics(cb.font())
+        # Overhead: 8px left pad + 4px right pad + 20px drop-down chevron = 32px
+        min_overhead = 32
+        w = cb.width()
+        texts = [cb.itemText(i) for i in range(cb.count())]
+        if cb.currentText() and cb.currentText() not in texts:
+            texts.append(cb.currentText())
+        for txt in texts:
+            if not txt:
+                continue
+            # Long descriptive labels in full-width FormLayout combos wrap/elide only if squeezed;
+            # every toolbar/card/dialog combo item should fit cleanly in its rendered width.
+            needed = fm.horizontalAdvance(txt) + min_overhead
+            if w < needed:
+                errors.append(
+                    f"[{label}] QComboBox clipped: item={txt!r} needs >= {needed}px "
+                    f"(text={fm.horizontalAdvance(txt)}px + {min_overhead}px), got width={w}px "
+                    f"(objectName={cb.objectName()!r})"
+                )
+
+    # 3. SpinBox / DoubleSpinBox anti-text-clipping check
+    for spn in root.findChildren((QSpinBox, QDoubleSpinBox)):
+        if not spn.isVisibleTo(root):
+            continue
+        fm = QFontMetrics(spn.font())
+        # Overhead: up/down buttons (~17px) + left/right padding (~9px) = 26px
+        min_overhead = 26
+        w = spn.width()
+        samples = [spn.text()]
+        if isinstance(spn, QDoubleSpinBox):
+            # Test typical upper-bound value (capped at 99.9 for unbounded coordinate/mm inputs)
+            hi = spn.maximum() if spn.maximum() <= 1000.0 else max(spn.value(), 99.9)
+            samples.append(f"{spn.prefix()}{spn.textFromValue(hi)}{spn.suffix()}")
+        else:
+            hi = spn.maximum() if spn.maximum() <= 1000 else max(spn.value(), 100)
+            samples.append(f"{spn.prefix()}{spn.textFromValue(hi)}{spn.suffix()}")
+        for sample in samples:
+            if not sample:
+                continue
+            needed = fm.horizontalAdvance(sample) + min_overhead
+            if w < needed:
+                errors.append(
+                    f"[{label}] {type(spn).__name__} clipped: sample={sample!r} needs >= {needed}px "
+                    f"(text={fm.horizontalAdvance(sample)}px + {min_overhead}px), got width={w}px "
+                    f"(objectName={spn.objectName()!r})"
+                )
+
+    # 4. Text QPushButton anti-clipping check (using DemiBold weight for checked-state safety)
+    for btn in root.findChildren(QPushButton):
+        if not btn.isVisibleTo(root):
+            continue
+        raw_txt = btn.text().replace("&", "").strip()
+        # Skip icon-only or 1-2 char symbol buttons (e.g., "×", "▲", "▼", "+", "−")
+        if len(raw_txt) <= 2:
+            continue
+        bold_font = QFont(btn.font())
+        bold_font.setWeight(QFont.Weight.DemiBold)
+        fm_bold = QFontMetrics(bold_font)
+        icon_w = (btn.iconSize().width() + 5) if not btn.icon().isNull() else 0
+        needed = fm_bold.horizontalAdvance(raw_txt) + icon_w + 10
+        w = btn.width()
+        if w < needed:
+            errors.append(
+                f"[{label}] QPushButton clipped: text={raw_txt!r} needs >= {needed}px "
+                f"(bold_text={fm_bold.horizontalAdvance(raw_txt)}px + icon={icon_w}px + 10px), "
+                f"got width={w}px (objectName={btn.objectName()!r})"
+            )
+
+    return errors
+
+
+def test_static_source_no_raw_qcombobox_or_qmenu() -> None:
+    """Audit all package source files to ensure zero raw QComboBox() or QMenu() calls sneak back in."""
+    pkg_dir = Path(__file__).resolve().parent.parent / "pdf_overlay"
+    pattern = re.compile(r"\b(QComboBox|QMenu)\s*\(")
+    offenders: List[Tuple[str, int, str]] = []
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        if py_file.name == "ui_widgets.py":
+            continue
+        for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if pattern.search(line):
+                offenders.append((py_file.name, lineno, stripped))
+    assert not offenders, f"Raw QComboBox()/QMenu() found (use FluentComboBox/FluentMenu): {offenders}"
+
+
+def test_qss_no_combobox_double_right_margin_and_unified_scrollbars() -> None:
+    """Verify QComboBox padding-right stays compact and Swiss CAD Precision scrollbars exist everywhere."""
+    app = _get_app()
+    win = MainWindow()
+    try:
+        qss = win.styleSheet()
+        # Extract QComboBox { ... } block
+        m_cb = re.search(r"QComboBox\s*\{([^}]*)\}", qss)
+        assert m_cb is not None, "Global QSS is missing QComboBox block"
+        m_pad = re.search(r"padding\s*:\s*([^;]+);", m_cb.group(1))
+        assert m_pad is not None, "QComboBox QSS is missing padding declaration"
+        parts = [int(p.replace("px", "")) for p in m_pad.group(1).split()]
+        # CSS shorthand: 1 value -> all; 2 values -> [v, h]; 4 values -> [top, right, bottom, left]
+        pad_right = parts[1] if len(parts) >= 2 else parts[0]
+        assert pad_right <= 8, (
+            f"QComboBox padding-right={pad_right}px is too large! Qt adds padding-right ON TOP of "
+            f"::drop-down width, causing text clipping. Keep padding-right <= 8px."
+        )
+
+        # Verify unified scrollbars in BOTH MainWindow global QSS and FluentComboBox popup QSS
+        for scope_name, sheet in (
+            ("MainWindow global QSS", qss),
+            ("FLUENT_COMBO_POPUP_QSS", FLUENT_COMBO_POPUP_QSS),
+        ):
+            assert "QScrollBar:vertical" in sheet, f"Missing QScrollBar:vertical in {scope_name}"
+            assert "QScrollBar::add-line:vertical" in sheet, f"Missing add-line zeroing in {scope_name}"
+            assert "height: 0px" in sheet, f"ScrollBar arrows not hidden (height: 0px) in {scope_name}"
+        assert "QScrollBar:horizontal" in qss, "Missing QScrollBar:horizontal in MainWindow global QSS"
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
+
+
+def test_live_widgets_all_unified_and_zero_text_clipping() -> None:
+    """Instantiate MainWindow, LayerCardWidget, and all key dialogs to verify zero text clipping."""
+    app = _get_app()
+    win = MainWindow()
+    all_errors: List[str] = []
+    try:
+        win.resize(1360, 820)
+        win.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(win, "MainWindow"))
+
+        # LayerCardWidget with realistic calibrated scale (e.g., 1:80.99)
+        sample_layer = LayerModel(
+            id="L_TEST",
+            file_path="sample_arch.pdf",
+            base_name="sample_arch",
+            layer_name="ARCH_PLAN_L01",
+            page_num=0,
+            page_count=1,
+            page_width_pt=841.89,
+            page_height_pt=595.28,
+            is_reference=False,
+            color="#e52521",
+            drawing_scale=80.99,
+        )
+        card = LayerCardWidget(
+            layer=sample_layer,
+            ref_scale=100.0,
+            is_active=True,
+            index=1,
+            total=2,
+            dim_count=3,
+            parent=win,
+        )
+        card.setFixedWidth(290)
+        card.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(card, "LayerCardWidget"))
+        card.close()
+
+        # CalibrateScaleDialog
+        dlg_cal = CalibrateScaleDialog(
+            measured_paper_mm=50.0,
+            ref_scale=100.0,
+            active_layer_name="ARCH_PLAN",
+            is_active_ref=False,
+            parent=win,
+        )
+        dlg_cal.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(dlg_cal, "CalibrateScaleDialog"))
+        dlg_cal.close()
+
+        # ExportOptionsDialog
+        dlg_exp = ExportOptionsDialog(
+            layers=[sample_layer],
+            dim_count=2,
+            note_count=1,
+            export_mode="raster_ocg",
+            dpi=300,
+            blend_mode="multiply",
+            enhance_thin_lines=True,
+            export_dims=True,
+            parent=win,
+        )
+        dlg_exp.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(dlg_exp, "ExportOptionsDialog"))
+        dlg_exp.close()
+
+        # BatchOverlayDialog
+        dlg_batch = BatchOverlayDialog(parent=win)
+        dlg_batch.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(dlg_batch, "BatchOverlayDialog"))
+        dlg_batch.close()
+
+        # QuickTextDialog
+        dlg_txt = QuickTextDialog(
+            note=TextNoteItem(id="N1", x_pt=10.0, y_pt=10.0, text="Test Note"),
+            is_new=True,
+            parent=win,
+        )
+        dlg_txt.show()
+        app.processEvents()
+        all_errors.extend(_audit_widget_tree(dlg_txt, "QuickTextDialog"))
+        dlg_txt.close()
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
+
+    assert not all_errors, "UI Layout Guard violations found:\n- " + "\n- ".join(all_errors)
+
+
+def test_fluent_combobox_popup_height_never_clips_last_row() -> None:
+    """Ensure FluentComboBox popup reserves ROW_HEIGHT + 2*spacing per row so bottom row is never clipped."""
+    app = _get_app()
+    win = MainWindow()
+    try:
+        win.resize(1360, 820)
+        win.show()
+        app.processEvents()
+
+        cb = win.cmb_dim_scale
+        assert isinstance(cb, FluentComboBox)
+        assert cb.count() >= 10
+        cb.showPopup()
+        app.processEvents()
+
+        popup = cb.view().window()
+        vis_rows = min(cb.count(), cb.maxVisibleItems(), 10)
+        row_pitch = FluentItemDelegate.ROW_HEIGHT + 2 * cb.view().spacing()
+        min_expected_h = vis_rows * row_pitch + 12
+
+        assert popup.height() >= min_expected_h, (
+            f"FluentComboBox popup height {popup.height()}px is too short for {vis_rows} rows "
+            f"(needs >= {min_expected_h}px with row_pitch={row_pitch}px) -> bottom row would clip!"
+        )
+        assert popup.width() >= cb.width()
+
+        cb.hidePopup()
+        app.processEvents()
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
