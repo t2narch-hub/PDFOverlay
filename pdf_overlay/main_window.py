@@ -2249,7 +2249,7 @@ class MainWindow(QMainWindow):
                 obj_name="RibbonHeroPrimary",
                 icon_color="#ffffff",
                 active_color="#ffffff",
-                min_w=58,
+                min_w=66,
             )
         )
         proj_host, proj_g = _make_3row_grid()
@@ -2294,7 +2294,7 @@ class MainWindow(QMainWindow):
         align_g.addWidget(_bind_tool_action(_cell_btn("align_2pt", "2-Pt Align", ""), "align_2pt"), 2, 1)
         b_align.addWidget(align_host)
 
-        # --- 4. TRANSFORM & CLIP (2 cols x 3 rows) ---
+        # --- 4. TRANSFORM & CLIP (Row 0: Rotate | Row 1: Flip | Row 2: Crop) ---
         _, b_trans = _make_section("Transform & Clip")
         trans_host, trans_g = _make_3row_grid()
         trans_g.addWidget(
@@ -2303,18 +2303,18 @@ class MainWindow(QMainWindow):
         )
         trans_g.addWidget(
             _cell_btn("rot_cw", "Rot CW", self._cad_tip("Rotate 90° Clockwise", "", "Rotate active layer 90° CW around its visual center."), lambda: self.rotate_active_layer_90(90.0)),
-            1, 0,
+            0, 1,
         )
         r_fliph = _cell_btn("flip_h", "Flip H", self.btn_flip_h.toolTip())
         _sync_pair(self.btn_flip_h, r_fliph, by_click=True)
-        trans_g.addWidget(r_fliph, 2, 0)
+        trans_g.addWidget(r_fliph, 1, 0)
 
         r_flipv = _cell_btn("flip_v", "Flip V", self.btn_flip_v.toolTip())
         _sync_pair(self.btn_flip_v, r_flipv, by_click=True)
-        trans_g.addWidget(r_flipv, 0, 1)
+        trans_g.addWidget(r_flipv, 1, 1)
         trans_g.addWidget(
             _bind_tool_action(_cell_btn("crop_rect", "Crop Rect", "", obj_name="RibbonCellBtnCyan", icon_color="#0e7490", active_color="#0369a1"), "crop_rect"),
-            1, 1,
+            2, 0,
         )
         trans_g.addWidget(
             _bind_tool_action(_cell_btn("crop_poly", "Crop Poly", "", obj_name="RibbonCellBtnCyan", icon_color="#0e7490", active_color="#0369a1"), "crop_poly"),
@@ -2326,7 +2326,7 @@ class MainWindow(QMainWindow):
         _, b_meas = _make_section("Measure & Scale")
         b_meas.addWidget(
             _bind_tool_action(
-                _hero_btn("dim_distance", "Dim", "", obj_name="RibbonHeroRed", icon_color="#dc2626", active_color="#b91c1c", min_w=46),
+                _hero_btn("dim_distance", "Dim", "", obj_name="RibbonHeroRed", icon_color="#dc2626", active_color="#b91c1c", min_w=50),
                 "dim_distance",
             )
         )
@@ -2381,7 +2381,7 @@ class MainWindow(QMainWindow):
             active_color="#1d4ed8",
             checkable=True,
             checked=self.chk_osnap.isChecked(),
-            min_w=52,
+            min_w=60,
         )
         _sync_pair(self.chk_osnap, r_osnap)
         b_snap.addWidget(r_osnap)
@@ -2411,7 +2411,7 @@ class MainWindow(QMainWindow):
                 obj_name="RibbonHeroSuccess",
                 icon_color="#ffffff",
                 active_color="#ffffff",
-                min_w=68,
+                min_w=80,
             )
         )
         exp_host, exp_g = _make_3row_grid()
@@ -2441,6 +2441,12 @@ class MainWindow(QMainWindow):
 
         scroll.setWidget(strip)
         scroll.setVisible(False)
+        def _sync_ribbon_scroll_height(*_args) -> None:
+            hbar = scroll.horizontalScrollBar()
+            need_h = 117 if hbar.maximum() > 0 else 106
+            if scroll.height() != need_h:
+                scroll.setFixedHeight(need_h)
+        scroll.horizontalScrollBar().rangeChanged.connect(_sync_ribbon_scroll_height)
         self._full_ribbon_scroll = scroll
         self._central_lay.insertWidget(0, scroll, 0)
 

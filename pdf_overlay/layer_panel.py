@@ -99,12 +99,6 @@ class LayerCardWidget(QFrame):
         self._dim_count = int(dim_count)
         self._updating = False
 
-        # Throttle rapid opacity slider drags so heavy keep-original-color sheets stay silky smooth
-        self._op_emit_timer = QTimer(self)
-        self._op_emit_timer.setSingleShot(True)
-        self._op_emit_timer.setInterval(35)
-        self._op_emit_timer.timeout.connect(self._flush_op_emit)
-
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setObjectName("LayerCard")
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
@@ -357,53 +351,20 @@ class LayerCardWidget(QFrame):
         self.spn_rot.setSingleStep(90.0)
         self.spn_rot.setSuffix("°")
         self.spn_rot.setValue(layer.rotation_deg)
-        self.spn_rot.setFixedWidth(50)
+        self.spn_rot.setFixedWidth(48)
         self.spn_rot.valueChanged.connect(self._on_rot_changed)
         r3.addWidget(_make_num_pill("∠", self.spn_rot, "Rotation angle in degrees clockwise (type value or scroll wheel)"))
-        root.addLayout(r3)
-
-        # --- Row 3b: Full-width Opacity slider + borderless numeric % input ---
-        op_pill = QFrame()
-        op_pill.setObjectName("OpacityPill")
-        op_pill.setFixedHeight(23)
-        op_pill.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        op_pill.setStyleSheet(
-            "#OpacityPill { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; }"
-        )
-        op_pill.setToolTip("Layer opacity (drag slider or type 10–100%)")
-        op_lay = QHBoxLayout(op_pill)
-        op_lay.setContentsMargins(6, 1, 4, 1)
-        op_lay.setSpacing(6)
-
-        lbl_op = QLabel("Op")
-        lbl_op.setStyleSheet("font-size: 11px; font-weight: 600; color: #64748b; background: transparent;")
-        op_lay.addWidget(lbl_op)
-
-        self.sld_op = QSlider(Qt.Orientation.Horizontal)
-        self.sld_op.setRange(10, 100)
-        self.sld_op.setSingleStep(5)
-        self.sld_op.setPageStep(10)
-        self.sld_op.setValue(layer.opacity)
-        self.sld_op.setMinimumWidth(60)
-        self.sld_op.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sld_op.setStyleSheet(_OPACITY_SLIDER_QSS)
-        self.sld_op.valueChanged.connect(self._on_op_slider_changed)
-        self.sld_op.sliderReleased.connect(self._flush_op_emit)
-        op_lay.addWidget(self.sld_op, 1)
 
         self.spn_op = QSpinBox()
         self.spn_op.setRange(10, 100)
         self.spn_op.setSingleStep(5)
         self.spn_op.setSuffix("%")
         self.spn_op.setValue(layer.opacity)
-        self.spn_op.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.spn_op.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.spn_op.setFixedWidth(46)
-        self.spn_op.setStyleSheet(_NO_BTN_SPIN_QSS)
+        self.spn_op.setFixedWidth(44)
         self.spn_op.valueChanged.connect(self._on_op_changed)
-        op_lay.addWidget(self.spn_op)
+        r3.addWidget(_make_num_pill("Op", self.spn_op, "Layer opacity 10–100% (type value or scroll mouse wheel)"))
 
-        root.addWidget(op_pill)
+        root.addLayout(r3)
 
         # --- Row 3b (XCLIP Badge): Shown only when layer has an active non-destructive crop boundary ---
         self.clip_sub_wrap = QWidget()
@@ -626,8 +587,6 @@ class LayerCardWidget(QFrame):
                 self.spn_rot.setValue(self.layer.rotation_deg)
             if self.spn_op.value() != self.layer.opacity:
                 self.spn_op.setValue(self.layer.opacity)
-            if self.sld_op.value() != self.layer.opacity:
-                self.sld_op.setValue(self.layer.opacity)
             self._update_eff_label()
             self._update_clip_badge()
             self._update_dim_sub_layer()
@@ -712,34 +671,9 @@ class LayerCardWidget(QFrame):
         self.layer.rotation_deg = val
         self.changed.emit(self.layer.id, False)
 
-    def _on_op_slider_changed(self, val: int) -> None:
-        if self._updating:
-            return
-        self._updating = True
-        try:
-            if self.spn_op.value() != val:
-                self.spn_op.setValue(val)
-        finally:
-            self._updating = False
-        self.layer.opacity = val
-        self._op_emit_timer.start()
-
-    def _flush_op_emit(self) -> None:
-        if self._op_emit_timer.isActive():
-            self._op_emit_timer.stop()
-        self.changed.emit(self.layer.id, True)
-
     def _on_op_changed(self, val: int) -> None:
         if self._updating:
             return
-        self._updating = True
-        try:
-            if self.sld_op.value() != val:
-                self.sld_op.setValue(val)
-        finally:
-            self._updating = False
-        if self._op_emit_timer.isActive():
-            self._op_emit_timer.stop()
         self.layer.opacity = val
         self.changed.emit(self.layer.id, True)
 

@@ -451,13 +451,11 @@ def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
         for spn in (card1.spn_dx, card1.spn_dy, card1.spn_rot, card1.spn_op):
             assert spn.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
 
-        # Verify 2-way sync between Opacity slider & numeric spinbox
-        card2.sld_op.setValue(45)
-        app.processEvents()
-        assert card2.spn_op.value() == 45
+        # Verify numeric Opacity input updates cleanly (no slider row)
         card2.spn_op.setValue(85)
         app.processEvents()
-        assert card2.sld_op.value() == 85
+        assert card2.spn_op.value() == 85
+        assert l2.opacity == 85
 
         # Verify card fits cleanly inside viewport (zero 2px blue-border clipping) across wide -> narrow widths!
         heights = {}
