@@ -399,7 +399,7 @@ def test_fluent_combobox_popup_height_never_clips_last_row() -> None:
 
 
 def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
-    """Verify default 400px sidebar, FlowLayout wrap down to 240px, zero right-border clipping, NoButtons inputs, and Opacity slider sync."""
+    """Verify compact ~310px default sidebar, FlowLayout wrap down to 240px, zero right-border clipping, NoButtons inputs, and Opacity slider sync."""
     from PySide6.QtWidgets import QAbstractSpinBox
 
     app = _get_app()
@@ -409,9 +409,9 @@ def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
         win.show()
         app.processEvents()
 
-        # Default startup sidebar width must be ~400px
+        # Default startup sidebar width must be compact ~310px (not eating 1/3 of screen)
         left_w = win.main_splitter.sizes()[0]
-        assert 390 <= left_w <= 410, f"Expected default sidebar width ~400px, got {left_w}px"
+        assert 295 <= left_w <= 325, f"Expected compact default sidebar width ~310px, got {left_w}px"
 
         l1 = LayerModel(
             id="L1",

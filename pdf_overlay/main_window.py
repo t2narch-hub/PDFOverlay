@@ -1018,7 +1018,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.addWidget(self.canvas)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([400, 1060])
+        self.main_splitter.setSizes([310, 1150])
 
         central = QWidget()
         self._central_lay = QVBoxLayout(central)
@@ -2117,7 +2117,7 @@ class MainWindow(QMainWindow):
             sec_lay.setSpacing(0)
 
             body = QWidget()
-            body.setStyleSheet("background: transparent;")
+            body.setObjectName("RibbonBody")
             body.setFixedHeight(85)
             body_lay = QHBoxLayout(body)
             body_lay.setContentsMargins(5, 4, 5, 4)
@@ -2135,7 +2135,7 @@ class MainWindow(QMainWindow):
 
         def _make_3row_grid() -> Tuple[QWidget, QGridLayout]:
             host = QWidget()
-            host.setStyleSheet("background: transparent;")
+            host.setObjectName("RibbonGridHost")
             g = QGridLayout(host)
             g.setContentsMargins(0, 0, 0, 0)
             g.setHorizontalSpacing(3)
@@ -2655,6 +2655,9 @@ class MainWindow(QMainWindow):
             QFrame#RibbonSectionLast {{
                 background: #ffffff;
                 border: none;
+            }}
+            QWidget#RibbonBody, QWidget#RibbonGridHost {{
+                background: transparent;
             }}
             QLabel#RibbonFooter {{
                 background: #f8fafc;

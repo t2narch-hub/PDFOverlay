@@ -311,18 +311,18 @@ class LayerCardWidget(QFrame):
 
         root.addLayout(r2)
 
-        # --- Row 3 (Responsive FlowLayout): Simplified X, Y, ∠ (no arrows) + Opacity Slider & Numeric Input ---
-        r3 = FlowLayout(h_spacing=5, v_spacing=5)
+        # --- Row 3a (Responsive FlowLayout): Compact X, Y, ∠ (no arrows) ---
+        r3 = FlowLayout(h_spacing=4, v_spacing=4)
 
         def _make_num_pill(label_text: str, spin: QAbstractSpinBox, tooltip: str) -> QFrame:
             pill = QFrame()
             pill.setObjectName("CadNumField")
-            pill.setFixedHeight(24)
+            pill.setFixedHeight(23)
             pill.setStyleSheet(_CAD_NUM_FIELD_QSS)
             pill.setToolTip(tooltip)
             lay = QHBoxLayout(pill)
             lay.setContentsMargins(5, 1, 3, 1)
-            lay.setSpacing(3)
+            lay.setSpacing(2)
             lbl = QLabel(label_text)
             lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #64748b; background: transparent;")
             lay.addWidget(lbl)
@@ -360,12 +360,12 @@ class LayerCardWidget(QFrame):
         self.spn_rot.setFixedWidth(50)
         self.spn_rot.valueChanged.connect(self._on_rot_changed)
         r3.addWidget(_make_num_pill("∠", self.spn_rot, "Rotation angle in degrees clockwise (type value or scroll wheel)"))
+        root.addLayout(r3)
 
-        # Opacity pill: slider + direct numeric % input (expands cleanly to fill row!)
+        # --- Row 3b: Full-width Opacity slider + borderless numeric % input ---
         op_pill = QFrame()
         op_pill.setObjectName("OpacityPill")
-        op_pill.setFixedHeight(24)
-        op_pill.setMinimumWidth(132)
+        op_pill.setFixedHeight(23)
         op_pill.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         op_pill.setStyleSheet(
             "#OpacityPill { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; }"
@@ -373,7 +373,7 @@ class LayerCardWidget(QFrame):
         op_pill.setToolTip("Layer opacity (drag slider or type 10–100%)")
         op_lay = QHBoxLayout(op_pill)
         op_lay.setContentsMargins(6, 1, 4, 1)
-        op_lay.setSpacing(5)
+        op_lay.setSpacing(6)
 
         lbl_op = QLabel("Op")
         lbl_op.setStyleSheet("font-size: 11px; font-weight: 600; color: #64748b; background: transparent;")
@@ -384,7 +384,7 @@ class LayerCardWidget(QFrame):
         self.sld_op.setSingleStep(5)
         self.sld_op.setPageStep(10)
         self.sld_op.setValue(layer.opacity)
-        self.sld_op.setMinimumWidth(46)
+        self.sld_op.setMinimumWidth(60)
         self.sld_op.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sld_op.setStyleSheet(_OPACITY_SLIDER_QSS)
         self.sld_op.valueChanged.connect(self._on_op_slider_changed)
@@ -403,8 +403,7 @@ class LayerCardWidget(QFrame):
         self.spn_op.valueChanged.connect(self._on_op_changed)
         op_lay.addWidget(self.spn_op)
 
-        r3.addWidget(op_pill)
-        root.addLayout(r3)
+        root.addWidget(op_pill)
 
         # --- Row 3b (XCLIP Badge): Shown only when layer has an active non-destructive crop boundary ---
         self.clip_sub_wrap = QWidget()
@@ -790,13 +789,11 @@ class LayerPanel(QWidget):
         hdr_row.addWidget(self.btn_fit_checked)
         layout.addLayout(hdr_row)
 
-        tip = QLabel(
-            "Click a card to set the <b>Active Layer</b> (Move / Align / XCLIP). "
-            "Type or drag sliders for <b>X, Y, ∠, Op</b>."
-        )
+        tip = QLabel("Click a card to set the <b>Active Layer</b> (Move / Align / XCLIP).")
         tip.setWordWrap(True)
         tip.setMinimumWidth(0)
-        tip.setStyleSheet("font-size: 11px; color: #4b5563; background: #ffffff; border: 1px solid #e2e8f0; padding: 6px; border-radius: 6px;")
+        tip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        tip.setStyleSheet("font-size: 11px; color: #4b5563; background: #ffffff; border: 1px solid #e2e8f0; padding: 5px 7px; border-radius: 6px;")
         layout.addWidget(tip)
 
         self.scroll = QScrollArea()
