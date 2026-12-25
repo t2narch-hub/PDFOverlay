@@ -528,7 +528,7 @@ def export_overlay_dxf(
         eff_scale = layer.effective_scale(ref_scale)
         local_pt_to_cad = eff_scale * pt_to_mm_1to1
 
-        src_doc = doc_manager.open_doc(layer.file_path)
+        src_doc = doc_manager.open_document(layer.file_path)
         tmp_doc = _prepare_upright_page_doc(src_doc, layer.page_num)
         try:
             page = tmp_doc[0]
