@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFontComboBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStatusBar,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -43,6 +45,8 @@ from . import __version__
 from .batch_dialog import BatchOverlayDialog, BatchOverlayWorker
 from .batch_engine import BatchConfig, BatchScanResult
 from .canvas_view import OverlayCanvasView
+from .dxf_exporter import export_overlay_dxf
+from .icons import make_cad_icon
 from .layer_panel import LayerPanel, _format_scale, _parse_scale_text
 from .models import DEFAULT_COLORS, DimensionItem, LayerModel, MM_PER_PT, ProjectTabState, STANDARD_SCALES, TextNoteItem
 from .page_picker_dialog import pick_pdf_pages
@@ -117,6 +121,55 @@ class ExportWorker(QThread):
                 cancel_check=lambda: self._cancel_flag,
             )
             self.finished_ok.emit(count, w_mm, h_mm, self.output_path)
+        except ExportCancelledError:
+            self.cancelled.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class DxfExportWorker(QThread):
+    progress = Signal(int, int, str)
+    finished_ok = Signal(dict, str)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        output_path: str,
+        layers: List[LayerModel],
+        dimensions: List[DimensionItem],
+        text_notes: List[TextNoteItem],
+        doc_manager: PDFDocumentManager,
+        include_hidden_layers: bool = False,
+        export_dimensions: bool = True,
+    ) -> None:
+        super().__init__()
+        self.output_path = output_path
+        self.layers = layers
+        self.dimensions = dimensions
+        self.text_notes = text_notes
+        self.doc_manager = doc_manager
+        self.include_hidden_layers = include_hidden_layers
+        self.export_dimensions = export_dimensions
+        self._cancel_flag = False
+
+    def request_cancel(self) -> None:
+        self._cancel_flag = True
+
+    def run(self) -> None:
+        try:
+            summary = export_overlay_dxf(
+                output_path=self.output_path,
+                layers=self.layers,
+                doc_manager=self.doc_manager,
+                dimensions=self.dimensions,
+                text_notes=self.text_notes,
+                include_hidden_layers=self.include_hidden_layers,
+                export_dimensions=self.export_dimensions,
+                progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+                cancel_check=lambda: self._cancel_flag,
+            )
+            self.finished_ok.emit(summary, self.output_path)
         except ExportCancelledError:
             self.cancelled.emit()
         except Exception as exc:
@@ -838,6 +891,7 @@ class MainWindow(QMainWindow):
         self._redo_stack: List[Tuple[Any, ...]] = []
 
         self._export_worker: Optional[ExportWorker] = None
+        self._dxf_worker: Optional[DxfExportWorker] = None
         self._batch_worker: Optional[BatchOverlayWorker] = None
         self._last_batch_config: Optional[BatchConfig] = None
         self._progress_dlg: Optional[QProgressDialog] = None
@@ -1345,6 +1399,11 @@ class MainWindow(QMainWindow):
         act_export.triggered.connect(self.export_pdf_dialog)
         m_file.addAction(act_export)
 
+        act_export_dxf = QAction("Export AutoCAD DXF (1 Layer = 1 Block)...", self)
+        act_export_dxf.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        act_export_dxf.triggered.connect(self.export_dxf_dialog)
+        m_file.addAction(act_export_dxf)
+
         act_batch = QAction("Batch Overlay (Pairs)...", self)
         act_batch.setShortcut(QKeySequence("Ctrl+Shift+B"))
         act_batch.triggered.connect(self.open_batch_overlay_dialog)
@@ -1453,14 +1512,68 @@ class MainWindow(QMainWindow):
         act_about.triggered.connect(self.show_about_dialog)
         m_help.addAction(act_about)
 
+    @staticmethod
+    def _cad_tip(title: str, shortcut: str, desc: str) -> str:
+        kbd = (
+            f" <span style='color:#38bdf8;font-family:Consolas,monospace;font-weight:700;'>[{shortcut}]</span>"
+            if shortcut
+            else ""
+        )
+        return f"<b>{title}</b>{kbd}<br><span style='color:#cbd5e1;'>{desc}</span>"
+
+    def _make_tool_tray(self, *widgets: QWidget) -> QFrame:
+        tray = QFrame()
+        tray.setObjectName("ToolTray")
+        lay = QHBoxLayout(tray)
+        lay.setContentsMargins(3, 2, 3, 2)
+        lay.setSpacing(2)
+        for w in widgets:
+            lay.addWidget(w)
+        return tray
+
+    def _make_icon_btn(
+        self,
+        icon_name: str,
+        tip: str,
+        slot,
+        *,
+        checkable: bool = False,
+        checked: bool = False,
+        obj_name: str = "IconBtn",
+        color_idle: str = "#334155",
+        color_active: str = "#1d4ed8",
+        btn_size: int = 28,
+        icon_size: int = 20,
+    ) -> QPushButton:
+        """Crisp square CAD vector button (20px glyph = 120% scale inside unchanged 28px button)."""
+        btn = QPushButton()
+        btn.setObjectName(obj_name)
+        btn.setFixedSize(btn_size, btn_size)
+        btn.setIcon(make_cad_icon(icon_name, color_idle=color_idle, color_active=color_active, size=icon_size))
+        btn.setIconSize(QSize(icon_size, icon_size))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tip)
+        if checkable:
+            btn.setCheckable(True)
+            btn.setChecked(checked)
+            btn.toggled.connect(slot)
+        else:
+            btn.clicked.connect(slot)
+        return btn
+
     def _make_toggle_pill(
-        self, text: str, checked: bool, tip: str, slot, obj_name: str = "TogglePill"
+        self, text: str, checked: bool, tip: str, slot, obj_name: str = "TogglePill", icon_name: Optional[str] = None
     ) -> QPushButton:
         btn = QPushButton(text)
         btn.setObjectName(obj_name)
         btn.setCheckable(True)
         btn.setChecked(checked)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tip)
+        if icon_name:
+            act_col = "#047857" if obj_name == "OsnapPill" else "#1d4ed8"
+            btn.setIcon(make_cad_icon(icon_name, color_idle="#475569", color_active=act_col, size=18))
+            btn.setIconSize(QSize(18, 18))
         btn.toggled.connect(slot)
         return btn
 
@@ -1470,122 +1583,181 @@ class MainWindow(QMainWindow):
         tb.setFloatable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
 
-        btn_add = QPushButton("+ Add PDFs")
+        btn_add = QPushButton("Add PDFs")
         btn_add.setObjectName("PrimaryBtn")
+        btn_add.setIcon(make_cad_icon("add", color_idle="#ffffff", size=19))
+        btn_add.setIconSize(QSize(19, 19))
+        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add.setToolTip(self._cad_tip("Add PDF Drawings", "Ctrl+O", "Add one or more architectural PDF files to the current tab."))
         btn_add.clicked.connect(self.add_pdfs_dialog)
         tb.addWidget(btn_add)
 
-        btn_open_proj = QPushButton("Open")
-        btn_open_proj.setToolTip("Open saved Overlay Project(s) (.pdfovl) in tabs (Ctrl+Shift+O)")
-        btn_open_proj.clicked.connect(self.open_project_dialog)
-        tb.addWidget(btn_open_proj)
-
-        btn_save_proj = QPushButton("Save")
-        btn_save_proj.setToolTip("Save current Overlay Project (.pdfovl) (Ctrl+S)")
-        btn_save_proj.clicked.connect(lambda: self.save_project(force_dialog=False))
-        tb.addWidget(btn_save_proj)
-
-        btn_clear = QPushButton("Clear")
-        btn_clear.setToolTip("Clear all PDF layers, measurements, and text notes in the current tab")
-        btn_clear.clicked.connect(self.clear_all)
-        tb.addWidget(btn_clear)
+        btn_open_proj = self._make_icon_btn(
+            "open",
+            self._cad_tip("Open Overlay Project", "Ctrl+Shift+O", "Open saved Overlay Project(s) (.pdfovl) in tabs."),
+            self.open_project_dialog,
+        )
+        btn_save_proj = self._make_icon_btn(
+            "save",
+            self._cad_tip("Save Overlay Project", "Ctrl+S", "Save current layers, alignment, XCLIP & measurements (.pdfovl)."),
+            lambda: self.save_project(force_dialog=False),
+        )
+        btn_clear = self._make_icon_btn(
+            "trash",
+            self._cad_tip("Clear Current Tab", "", "Remove all PDF layers, measurements, and text notes in the current tab."),
+            self.clear_all,
+            obj_name="IconBtnDanger",
+        )
+        tb.addWidget(self._make_tool_tray(btn_open_proj, btn_save_proj, btn_clear))
 
         tb.addSeparator()
 
-        tb.addWidget(QLabel(" Export: "))
         self.cmb_export_mode = FluentComboBox()
-        self.cmb_export_mode.addItem("Raster (Light)", "raster_ocg")
         self.cmb_export_mode.addItem("Vector + Layers", "vector_ocg")
-        self.cmb_export_mode.setFixedWidth(148)
+        self.cmb_export_mode.addItem("Raster (Light)", "raster_ocg")
+        self.cmb_export_mode.setFixedWidth(142)
+        self.cmb_export_mode.setFixedHeight(28)
         self.cmb_export_mode.setToolTip(
-            "Both modes strip original CAD layers and create 1 toggleable PDF Layer (OCG) per file:\n"
-            "• Raster (Light): flattens lines into lightweight 16-shade Indexed PNG + Multiply/Darken.\n"
-            "• Vector + Layers: preserves crisp infinite-zoom vector lines."
+            self._cad_tip(
+                "PDF Export Engine",
+                "",
+                "Vector + Layers preserves infinite-zoom CAD lines; Raster (Light) produces lightweight 16-shade Indexed PNG layers.",
+            )
         )
         self.cmb_export_mode.currentIndexChanged.connect(self._on_export_mode_changed)
         tb.addWidget(self.cmb_export_mode)
 
-        tb.addWidget(QLabel(" DPI: "))
         self.cmb_dpi = FluentComboBox()
         for d in (200, 300, 350, 400, 450):
-            self.cmb_dpi.addItem(f"{d}", d)
+            self.cmb_dpi.addItem(f"{d} DPI", d)
         self.cmb_dpi.setCurrentIndex(1)
-        self.cmb_dpi.setFixedWidth(76)
+        self.cmb_dpi.setFixedWidth(84)
+        self.cmb_dpi.setFixedHeight(28)
+        self.cmb_dpi.setToolTip(self._cad_tip("Raster Render DPI", "", "Resolution used when exporting Raster (Light) mode."))
         tb.addWidget(self.cmb_dpi)
 
-        tb.addWidget(QLabel(" Blend: "))
         self.cmb_blend = FluentComboBox()
         self.cmb_blend.addItem("Multiply", "multiply")
         self.cmb_blend.addItem("Darken", "darken")
-        self.cmb_blend.setFixedWidth(112)
+        self.cmb_blend.setFixedWidth(96)
+        self.cmb_blend.setFixedHeight(28)
+        self.cmb_blend.setToolTip(self._cad_tip("Overlay Blend Mode", "", "How overlapping PDF layer inks composite on screen & export."))
         self.cmb_blend.currentIndexChanged.connect(self._on_blend_changed)
         tb.addWidget(self.cmb_blend)
 
-        self.chk_boost = self._make_toggle_pill(
-            "Thin Lines", True, "Enhance thin CAD lines (On/Off)", self._on_boost_changed
+        self.chk_boost = self._make_icon_btn(
+            "thin_lines",
+            self._cad_tip("Thin Lines Enhancement", "", "Boost visibility of ultra-thin CAD lines on screen (On/Off)."),
+            self._on_boost_changed,
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_boost)
-
-        self.chk_export_dims = self._make_toggle_pill(
-            "Export Dims",
-            True,
-            "Export measurements & text notes onto separate toggleable PDF layers (On/Off)",
+        self.chk_export_dims = self._make_icon_btn(
+            "export_dims",
+            self._cad_tip("Export Dimensions & Notes", "", "Include measurements & text notes as separate layers when exporting PDF/DXF."),
             lambda _v: None,
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_export_dims)
+        btn_fit = self._make_icon_btn(
+            "zoom_fit",
+            self._cad_tip("Zoom Fit Sheet", "F", "Fit the Reference drawing sheet cleanly into the viewport."),
+            self.canvas.fit_to_sheet,
+        )
+        tb.addWidget(self._make_tool_tray(self.chk_boost, self.chk_export_dims, btn_fit))
 
         tb.addSeparator()
 
-        btn_fit = QPushButton("Zoom Fit (F)")
-        btn_fit.setToolTip("Zoom canvas to fit the Reference sheet in window (Shortcut: F)")
-        btn_fit.clicked.connect(self.canvas.fit_to_sheet)
-        tb.addWidget(btn_fit)
-
-        self.btn_export = QPushButton("Save Overlay PDF")
+        self.btn_export = QPushButton("Export PDF")
         self.btn_export.setObjectName("SuccessBtn")
+        self.btn_export.setIcon(make_cad_icon("export_pdf", color_idle="#ffffff", size=19))
+        self.btn_export.setIconSize(QSize(19, 19))
+        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export.setToolTip(self._cad_tip("Export Layered PDF", "Ctrl+E", "Export aligned overlay into a multi-layer OCG PDF."))
         self.btn_export.clicked.connect(self.export_pdf_dialog)
         tb.addWidget(self.btn_export)
 
-        self.btn_batch_overlay = QPushButton("Batch Overlay")
+        self.btn_export_dxf = QPushButton("Export DXF")
+        self.btn_export_dxf.setObjectName("DxfBtn")
+        self.btn_export_dxf.setIcon(make_cad_icon("export_dxf", color_idle="#ffffff", size=19))
+        self.btn_export_dxf.setIconSize(QSize(19, 19))
+        self.btn_export_dxf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_dxf.setToolTip(
+            self._cad_tip(
+                "Export AutoCAD DXF (1:1 Blocks)",
+                "Ctrl+Shift+D",
+                "Export 1:1 AutoCAD R2018 .DXF where each PDF layer becomes 1 named Block preserving its override color & XCLIP.",
+            )
+        )
+        self.btn_export_dxf.clicked.connect(self.export_dxf_dialog)
+        tb.addWidget(self.btn_export_dxf)
+
+        self.btn_batch_overlay = QPushButton("Batch")
         self.btn_batch_overlay.setObjectName("BatchBtn")
+        self.btn_batch_overlay.setIcon(make_cad_icon("batch", color_idle="#ffffff", size=19))
+        self.btn_batch_overlay.setIconSize(QSize(19, 19))
+        self.btn_batch_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_batch_overlay.setToolTip(
-            "Batch overlay 1,000+ PDF drawing pairs automatically in the background (Ctrl+Shift+B)"
+            self._cad_tip("Batch Overlay (1,000+ Pairs)", "Ctrl+Shift+B", "Overlay hundreds or thousands of drawing pairs automatically in the background.")
         )
         self.btn_batch_overlay.clicked.connect(self.open_batch_overlay_dialog)
         tb.addWidget(self.btn_batch_overlay)
 
-        tb.addSeparator()
+        # Push OSNAP cluster to right edge cleanly
+        spacer_r1 = QWidget()
+        spacer_r1.setSizePolicy(spacer_r1.sizePolicy().Policy.Expanding, spacer_r1.sizePolicy().Policy.Preferred)
+        tb.addWidget(spacer_r1)
 
         self.chk_osnap = self._make_toggle_pill(
             "OSNAP",
             True,
-            "Toggle Vector, Grid & 4-Corner Sheet Object Snap (F3)",
+            self._cad_tip("Master OSNAP", "F3", "Toggle Vector, Grid & 4-Corner Sheet Object Snap (On/Off)."),
             lambda v: setattr(self.canvas, "osnap_enabled", v),
             obj_name="OsnapPill",
+            icon_name="osnap",
         )
-        tb.addWidget(self.chk_osnap)
         sc_f3 = QShortcut(QKeySequence("F3"), self)
         sc_f3.activated.connect(self.chk_osnap.toggle)
 
-        self.chk_snap_int = self._make_toggle_pill(
-            "INT", True, "Snap to Grid / Line Intersections (On/Off)", lambda v: setattr(self.canvas, "snap_int", v)
+        self.chk_snap_int = self._make_icon_btn(
+            "snap_int",
+            self._cad_tip("OSNAP: Intersection (INT)", "", "Snap to vector line & grid intersections."),
+            lambda v: setattr(self.canvas, "snap_int", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_snap_int)
-
-        self.chk_snap_end = self._make_toggle_pill(
-            "END", True, "Snap to Line & Sheet Corner Endpoints (On/Off)", lambda v: setattr(self.canvas, "snap_end", v)
+        self.chk_snap_end = self._make_icon_btn(
+            "snap_end",
+            self._cad_tip("OSNAP: Endpoint (END)", "", "Snap to line endpoints and 4 sheet corners."),
+            lambda v: setattr(self.canvas, "snap_end", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_snap_end)
-
-        self.chk_snap_mid = self._make_toggle_pill(
-            "MID", True, "Snap to Line Midpoints (On/Off)", lambda v: setattr(self.canvas, "snap_mid", v)
+        self.chk_snap_mid = self._make_icon_btn(
+            "snap_mid",
+            self._cad_tip("OSNAP: Midpoint (MID)", "", "Snap to vector segment midpoints."),
+            lambda v: setattr(self.canvas, "snap_mid", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_snap_mid)
-
-        self.chk_snap_axis = self._make_toggle_pill(
-            "AXIS", True, "Snap onto Axis / Sheet Edge Lines (On/Off)", lambda v: setattr(self.canvas, "snap_axis", v)
+        self.chk_snap_axis = self._make_icon_btn(
+            "snap_axis",
+            self._cad_tip("OSNAP: Grid Axis (AXIS)", "", "Snap along grid axis lines and sheet borders."),
+            lambda v: setattr(self.canvas, "snap_axis", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
         )
-        tb.addWidget(self.chk_snap_axis)
+        tb.addWidget(
+            self._make_tool_tray(
+                self.chk_osnap, self.chk_snap_int, self.chk_snap_end, self.chk_snap_mid, self.chk_snap_axis
+            )
+        )
 
     def _build_cad_toolbar(self) -> None:
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
@@ -1598,154 +1770,254 @@ class MainWindow(QMainWindow):
         self.tool_group.setExclusive(True)
         self._tool_actions: Dict[str, QAction] = {}
 
-        def add_tool(key: str, text: str, shortcut: str, tip: str, checked: bool = False) -> QAction:
-            act = QAction(text, self)
+        def make_tool_btn(
+            key: str,
+            icon_name: str,
+            title: str,
+            shortcut: str,
+            desc: str,
+            *,
+            accent: str = "blue",
+            checked: bool = False,
+        ) -> QToolButton:
+            accent_colors = {
+                "blue": ("#1d4ed8", "ToolBtnBlue"),
+                "cyan": ("#0369a1", "ToolBtnCyan"),
+                "red": ("#b91c1c", "ToolBtnRed"),
+                "emerald": ("#047857", "ToolBtnEmerald"),
+            }
+            act_hex, obj_name = accent_colors.get(accent, ("#1d4ed8", "ToolBtnBlue"))
+            act = QAction(make_cad_icon(icon_name, color_idle="#334155", color_active=act_hex, size=20), title, self)
             act.setCheckable(True)
             act.setChecked(checked)
             if shortcut:
                 act.setShortcut(QKeySequence(shortcut))
-            act.setToolTip(tip)
+            act.setToolTip(self._cad_tip(title, shortcut, desc))
             act.triggered.connect(lambda _c=False, k=key: self._activate_tool(k))
             self.tool_group.addAction(act)
-            tb.addAction(act)
+            self.addAction(act)
             self._tool_actions[key] = act
-            return act
 
-        add_tool("pan", "Select (V)", "V", "Select / Pan (V): Pan canvas, select & drag measurements or text notes (Del to delete, Alt+Drag moves layer)", checked=True)
-        add_tool("drag_layer", "Move (M)", "M", "Move Layer (M): Drag active layer directly with mouse (or use Arrow keys)")
+            btn = QToolButton()
+            btn.setObjectName(obj_name)
+            btn.setDefaultAction(act)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            btn.setFixedSize(28, 28)
+            btn.setIconSize(QSize(20, 20))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            return btn
 
-        tb.addSeparator()
-        add_tool("align_1pt", "1-Pt (1)", "1", "1-Point Align (1): Click point on active layer → target point on reference")
-        add_tool("align_axis_x", "Axis X (X)", "X", "Align Vertical Grid Axis (X): Horizontal shift dX only")
-        add_tool("align_axis_y", "Axis Y (Y)", "Y", "Align Horizontal Grid Axis (Y): Vertical shift dY only")
-        add_tool("align_2pt", "2-Pt (2)", "2", "2-Point Align (2): Click 2 source points → 2 target points (aligns Position + Rotation)")
+        # Group 1: Navigate & Move
+        tb.addWidget(
+            self._make_tool_tray(
+                make_tool_btn(
+                    "pan",
+                    "select",
+                    "Select / Pan",
+                    "V",
+                    "Pan canvas, select & edit dimensions, text notes or XCLIP grips (Alt+Drag moves layer).",
+                    checked=True,
+                ),
+                make_tool_btn(
+                    "drag_layer",
+                    "move",
+                    "Move Active Layer",
+                    "M",
+                    "Drag the active PDF layer freely with mouse or nudge with Arrow keys.",
+                ),
+            )
+        )
 
-        tb.addSeparator()
+        # Group 2: Align
+        tb.addWidget(
+            self._make_tool_tray(
+                make_tool_btn("align_1pt", "align_1pt", "1-Point Align", "1", "Click 1 point on active layer → target point on reference."),
+                make_tool_btn("align_axis_x", "align_axis_x", "Align Vertical Axis (dX)", "X", "Match two vertical axes — horizontal shift dX only."),
+                make_tool_btn("align_axis_y", "align_axis_y", "Align Horizontal Axis (dY)", "Y", "Match two horizontal axes — vertical shift dY only."),
+                make_tool_btn("align_2pt", "align_2pt", "2-Point Align", "2", "Click 2 source points → 2 target points (aligns Position + Rotation)."),
+            )
+        )
 
-        # Dedicated Rotate & Flip zone (operates on Active Moving Layer around its visual center)
-        btn_rot_ccw = QPushButton("↺ 90°")
-        btn_rot_ccw.setToolTip("Rotate active layer 90° Counter-Clockwise")
-        btn_rot_ccw.clicked.connect(lambda: self.rotate_active_layer_90(-90.0))
-        tb.addWidget(btn_rot_ccw)
-
-        btn_rot_cw = QPushButton("↻ 90°")
-        btn_rot_cw.setToolTip("Rotate active layer 90° Clockwise")
-        btn_rot_cw.clicked.connect(lambda: self.rotate_active_layer_90(90.0))
-        tb.addWidget(btn_rot_cw)
-
-        self.btn_flip_h = QPushButton("⇄ Flip H")
-        self.btn_flip_h.setObjectName("TogglePill")
+        # Group 3: Transform (Rotate & Flip)
+        btn_rot_ccw = self._make_icon_btn(
+            "rot_ccw",
+            self._cad_tip("Rotate 90° Counter-Clockwise", "", "Rotate active layer 90° CCW around its visual center."),
+            lambda: self.rotate_active_layer_90(-90.0),
+        )
+        btn_rot_cw = self._make_icon_btn(
+            "rot_cw",
+            self._cad_tip("Rotate 90° Clockwise", "", "Rotate active layer 90° CW around its visual center."),
+            lambda: self.rotate_active_layer_90(90.0),
+        )
+        self.btn_flip_h = self._make_icon_btn(
+            "flip_h",
+            self._cad_tip("Flip Horizontal", "", "Mirror active layer Left ↔ Right."),
+            self.toggle_active_layer_flip_h,
+            checkable=False,
+            obj_name="IconToggleBlue",
+        )
         self.btn_flip_h.setCheckable(True)
-        self.btn_flip_h.setToolTip("Flip active layer Horizontally (Mirror Left ↔ Right)")
-        self.btn_flip_h.clicked.connect(self.toggle_active_layer_flip_h)
-        tb.addWidget(self.btn_flip_h)
-
-        self.btn_flip_v = QPushButton("⇅ Flip V")
-        self.btn_flip_v.setObjectName("TogglePill")
+        self.btn_flip_v = self._make_icon_btn(
+            "flip_v",
+            self._cad_tip("Flip Vertical", "", "Mirror active layer Top ↕ Bottom."),
+            self.toggle_active_layer_flip_v,
+            checkable=False,
+            obj_name="IconToggleBlue",
+        )
         self.btn_flip_v.setCheckable(True)
-        self.btn_flip_v.setToolTip("Flip active layer Vertically (Mirror Top ↕ Bottom)")
-        self.btn_flip_v.clicked.connect(self.toggle_active_layer_flip_v)
-        tb.addWidget(self.btn_flip_v)
+        tb.addWidget(self._make_tool_tray(btn_rot_ccw, btn_rot_cw, self.btn_flip_h, self.btn_flip_v))
 
-        tb.addSeparator()
-        add_tool(
-            "crop_rect",
-            "Crop Rect (K)",
-            "K",
-            "Crop Rectangle / XCLIP (K): Drag a rectangle on the active layer to KEEP only inside (non-destructively hides titleblock/borders outside)",
-        )
-        add_tool(
-            "crop_poly",
-            "Crop Poly (G)",
-            "G",
-            "Crop Polygon / XCLIP (G): Click polygon corners on the active layer to KEEP inside (Shift=Ortho, Right-Click / Double-Click / Enter to close)",
+        # Group 4: XCLIP Crop
+        tb.addWidget(
+            self._make_tool_tray(
+                make_tool_btn(
+                    "crop_rect",
+                    "crop_rect",
+                    "Crop Rectangle (XCLIP)",
+                    "K",
+                    "Drag a rectangle on the active layer to KEEP inside (non-destructively hides titleblock/borders).",
+                    accent="cyan",
+                ),
+                make_tool_btn(
+                    "crop_poly",
+                    "crop_poly",
+                    "Crop Polygon (XCLIP)",
+                    "G",
+                    "Click polygon corners to KEEP inside (Shift=Ortho, Right-Click / Enter to close).",
+                    accent="cyan",
+                ),
+            )
         )
 
-        tb.addSeparator()
-        add_tool("dim_distance", "Dim (D)", "D", "Distance Dimension (D): Click P1 → P2 (Shift=Ortho) → Offset")
-        add_tool("dim_perimeter", "Perim (P)", "P", "Perimeter Polyline (P): Click vertices, Right-click/Enter to finish")
-        add_tool("dim_area", "Area (A)", "A", "Polygon Area (A): Click corners, Right-click/Enter to close")
-        add_tool("add_text", "Text (T)", "T", "Add Quick Text Note (T): Click on drawing to place text (font, size, boundary, background)")
-        add_tool(
+        # Group 5: Measure & Markup
+        tb.addWidget(
+            self._make_tool_tray(
+                make_tool_btn("dim_distance", "dim_distance", "Distance Dimension", "D", "Click P1 → P2 (Shift=Ortho) → Drag offset to place dimension.", accent="red"),
+                make_tool_btn("dim_perimeter", "dim_perimeter", "Perimeter Polyline", "P", "Click vertices along a path, Right-Click / Enter to finish.", accent="red"),
+                make_tool_btn("dim_area", "dim_area", "Polygon Area", "A", "Click corners of an area, Right-Click / Enter to close.", accent="red"),
+                make_tool_btn("add_text", "text_note", "Quick Text Note", "T", "Click anywhere on the drawing to place an editable text note.", accent="red"),
+            )
+        )
+
+        # Group 6: Scale 1:1 Calibration
+        btn_scale_2pt = make_tool_btn(
             "calibrate_scale",
-            "Scale 2-Pt (C)",
+            "scale_2pt",
+            "Scale by 2 Points (1:1)",
             "C",
-            "Scale by 2 Points (C): Pick 2 known points on the active/reference PDF and enter real distance (mm/m) to calibrate exact 1:1 scale (Hold Shift for Ortho H/V)",
+            "Pick 2 known points (Shift=Ortho H/V) and enter real-world distance (mm/m) to calibrate exact 1:1 scale.",
+            accent="emerald",
         )
-
-        self.btn_auto_grid = QPushButton("Auto-Grid")
-        self.btn_auto_grid.setToolTip(
-            "Auto-Scale by Construction Grid: detect grid bubbles & bay dimensions (e.g. N6↔N7 = 9000) to calibrate exact 1:N scale"
+        self.btn_auto_grid = self._make_icon_btn(
+            "auto_grid",
+            self._cad_tip(
+                "Auto-Scale by Construction Grid",
+                "",
+                "Automatically detect grid bubbles & bay dimensions (e.g. P7↔P6 = 6322) to calibrate exact 1:N scale.",
+            ),
+            self.run_auto_scale_by_grid,
+            color_idle="#047857",
+            color_active="#047857",
         )
-        self.btn_auto_grid.clicked.connect(self.run_auto_scale_by_grid)
-        tb.addWidget(self.btn_auto_grid)
+        tb.addWidget(self._make_tool_tray(btn_scale_2pt, self.btn_auto_grid))
 
-        tb.addSeparator()
+        # Push compact Dim Style tray to right edge cleanly
+        spacer_r2 = QWidget()
+        spacer_r2.setSizePolicy(spacer_r2.sizePolicy().Policy.Expanding, spacer_r2.sizePolicy().Policy.Preferred)
+        tb.addWidget(spacer_r2)
 
-        tb.addWidget(QLabel(" Scale:"))
         self.cmb_dim_scale = FluentComboBox()
         self.cmb_dim_scale.setEditable(True)
-        self.cmb_dim_scale.setFixedWidth(92)
+        self.cmb_dim_scale.setFixedWidth(88)
+        self.cmb_dim_scale.setFixedHeight(24)
         self.cmb_dim_scale.setToolTip(
-            "Measurement scale for Distance, Perimeter & Area (e.g. 1:100 displays 15mm paper as 1500 mm)."
+            self._cad_tip("Dimension Scale", "", "Scale used for Distance, Perimeter & Area measurements (Auto follows REF scale).")
         )
         self.cmb_dim_scale.addItem("Auto", None)
         for s in STANDARD_SCALES:
             self.cmb_dim_scale.addItem(_format_scale(s), s)
         self.cmb_dim_scale.setCurrentIndex(0)
         self.cmb_dim_scale.currentTextChanged.connect(self._on_dim_scale_changed)
-        tb.addWidget(self.cmb_dim_scale)
 
         self.cmb_dim_unit = FluentComboBox()
         self.cmb_dim_unit.addItems(["mm", "cm", "m"])
-        self.cmb_dim_unit.setFixedWidth(80)
-        self.cmb_dim_unit.setToolTip("Measurement unit")
+        self.cmb_dim_unit.setFixedWidth(64)
+        self.cmb_dim_unit.setFixedHeight(24)
+        self.cmb_dim_unit.setToolTip(self._cad_tip("Measurement Unit", "", "Display unit for dimensions (mm / cm / m)."))
         self.cmb_dim_unit.currentTextChanged.connect(self._on_dim_style_changed)
-        tb.addWidget(self.cmb_dim_unit)
 
         self.cmb_dim_tick = FluentComboBox()
         self.cmb_dim_tick.addItem("Tick /", "tick")
         self.cmb_dim_tick.addItem("Arrow ↔", "arrow")
-        self.cmb_dim_tick.setFixedWidth(104)
-        self.cmb_dim_tick.setToolTip("Dimension endpoint style")
+        self.cmb_dim_tick.setFixedWidth(88)
+        self.cmb_dim_tick.setFixedHeight(24)
+        self.cmb_dim_tick.setToolTip(self._cad_tip("Dimension Endpoint Style", "", "Switch between architectural 45° tick and CAD arrow."))
         self.cmb_dim_tick.currentIndexChanged.connect(self._on_dim_style_changed)
-        tb.addWidget(self.cmb_dim_tick)
 
-        tb.addWidget(QLabel(" Text Size:"))
+        lbl_fs_ico = QLabel()
+        lbl_fs_ico.setPixmap(make_cad_icon("text_size_a", color_idle="#475569", size=15).pixmap(15, 15))
+        lbl_fs_ico.setToolTip(self._cad_tip("Dimension Text Size", "", "Text height in points (1.0 pt – 36.0 pt)."))
+
         self.spn_dim_fs = QDoubleSpinBox()
         self.spn_dim_fs.setRange(1.0, 36.0)
         self.spn_dim_fs.setDecimals(1)
         self.spn_dim_fs.setSingleStep(0.5)
         self.spn_dim_fs.setValue(4.0)
         self.spn_dim_fs.setSuffix("pt")
-        self.spn_dim_fs.setFixedWidth(70)
-        self.spn_dim_fs.setToolTip("Measurement text size (down to 1.0 pt)")
+        self.spn_dim_fs.setFixedWidth(66)
+        self.spn_dim_fs.setFixedHeight(24)
+        self.spn_dim_fs.setToolTip(self._cad_tip("Dimension Text Size", "", "Measurement text size (1.0 pt – 36.0 pt)."))
         self.spn_dim_fs.valueChanged.connect(self._on_dim_style_changed)
-        tb.addWidget(self.spn_dim_fs)
 
-        tb.addWidget(QLabel(" Line Weight:"))
+        lbl_lw_ico = QLabel()
+        lbl_lw_ico.setPixmap(make_cad_icon("line_weight", color_idle="#475569", size=15).pixmap(15, 15))
+        lbl_lw_ico.setToolTip(self._cad_tip("Dimension Line Weight", "", "Stroke weight in points (0.2 pt – 5.0 pt)."))
+
         self.spn_dim_lw = QDoubleSpinBox()
         self.spn_dim_lw.setRange(0.2, 5.0)
         self.spn_dim_lw.setDecimals(1)
         self.spn_dim_lw.setSingleStep(0.2)
         self.spn_dim_lw.setValue(0.5)
         self.spn_dim_lw.setSuffix("pt")
-        self.spn_dim_lw.setFixedWidth(68)
-        self.spn_dim_lw.setToolTip("Measurement line weight (0.2 pt – 5.0 pt, scales arrows/ticks automatically)")
+        self.spn_dim_lw.setFixedWidth(64)
+        self.spn_dim_lw.setFixedHeight(24)
+        self.spn_dim_lw.setToolTip(self._cad_tip("Dimension Line Weight", "", "Measurement line weight (0.2 pt – 5.0 pt)."))
         self.spn_dim_lw.valueChanged.connect(self._on_dim_style_changed)
-        tb.addWidget(self.spn_dim_lw)
 
         self.btn_dim_color = QPushButton()
         self.btn_dim_color.setFixedSize(24, 24)
-        self.btn_dim_color.setToolTip("Measurement color")
+        self.btn_dim_color.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dim_color.setToolTip(self._cad_tip("Dimension Color", "", "Pick stroke & text color for measurements."))
         self._update_dim_color_btn()
         self.btn_dim_color.clicked.connect(self._pick_dim_color)
-        tb.addWidget(self.btn_dim_color)
 
-        btn_clr_dims = QPushButton("Clear All")
-        btn_clr_dims.setToolTip("Clear all measurements and text notes (press Delete key to remove selected item)")
-        btn_clr_dims.clicked.connect(self.clear_annotations)
-        tb.addWidget(btn_clr_dims)
+        btn_clr_dims = self._make_icon_btn(
+            "trash",
+            self._cad_tip("Clear All Measurements", "", "Delete all dimensions and text notes (press Delete key to remove selected item)."),
+            self.clear_annotations,
+            obj_name="IconBtnDanger",
+            btn_size=24,
+            icon_size=17,
+        )
+
+        dim_tray = QFrame()
+        dim_tray.setObjectName("ToolTray")
+        dim_lay = QHBoxLayout(dim_tray)
+        dim_lay.setContentsMargins(5, 3, 5, 3)
+        dim_lay.setSpacing(5)
+        for w in (
+            self.cmb_dim_scale,
+            self.cmb_dim_unit,
+            self.cmb_dim_tick,
+            lbl_fs_ico,
+            self.spn_dim_fs,
+            lbl_lw_ico,
+            self.spn_dim_lw,
+            self.btn_dim_color,
+            btn_clr_dims,
+        ):
+            dim_lay.addWidget(w)
+        tb.addWidget(dim_tray)
 
     def _apply_global_style(self) -> None:
         down_icon = qss_url(os.path.join("assets", "chevron_down.png"))
@@ -1762,13 +2034,15 @@ class MainWindow(QMainWindow):
             }}
             QMenuBar {{
                 background: #f8fafc;
-                color: #111827;
-                border-bottom: 1px solid #d1d5db;
+                color: #0f172a;
+                border-bottom: 1px solid #d8e0ea;
+                padding: 2px 4px;
             }}
             QMenuBar::item {{
                 background: transparent;
-                color: #111827;
+                color: #334155;
                 padding: 4px 8px;
+                border-radius: 4px;
             }}
             QMenuBar::item:selected {{
                 background: #dbeafe;
@@ -1776,32 +2050,52 @@ class MainWindow(QMainWindow):
             }}
             QMenu {{
                 background: #ffffff;
-                color: #111827;
+                color: #0f172a;
                 border: 1px solid #cbd5e1;
-                padding: 4px 0;
+                padding: 4px;
             }}
             QMenu::item {{
-                padding: 5px 24px 5px 12px;
-                color: #111827;
+                padding: 6px 26px 6px 10px;
+                margin: 1px 0px;
+                border-radius: 5px;
+                color: #1e293b;
             }}
             QMenu::item:selected {{
-                background: #2563eb;
-                color: #ffffff;
+                background: #eff6ff;
+                color: #1d4ed8;
             }}
             QMenu::item:disabled {{
-                color: #9ca3af;
+                color: #94a3b8;
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: #e2e8f0;
+                margin: 4px 6px;
+            }}
+            QToolTip {{
+                background-color: #0f172a;
+                color: #f8fafc;
+                border: 1px solid #334155;
+                border-radius: 6px;
+                padding: 6px 9px;
+                font-size: 12px;
             }}
             QToolBar {{
                 background: #ffffff;
-                color: #111827;
-                border-bottom: 1px solid #d1d5db;
-                spacing: 4px;
+                color: #0f172a;
+                border-bottom: 1px solid #d8e0ea;
+                spacing: 5px;
                 padding: 4px 8px;
             }}
             QToolBar::separator {{
-                background: #e2e8f0;
+                background: #d8e0ea;
                 width: 1px;
-                margin: 3px 5px;
+                margin: 4px 4px;
+            }}
+            QFrame#ToolTray {{
+                background: #f4f7fa;
+                border: 1px solid #dfe6ef;
+                border-radius: 7px;
             }}
             QLabel, QCheckBox, QRadioButton {{
                 color: #111827;
@@ -1850,18 +2144,18 @@ class MainWindow(QMainWindow):
             QStatusBar {{
                 background: #f8fafc;
                 color: #1f2937;
-                border-top: 1px solid #d1d5db;
+                border-top: 1px solid #d8e0ea;
             }}
             QScrollArea {{
-                background: #f3f4f6;
+                background: #eef2f6;
             }}
             QPushButton {{
-                height: 24px;
-                padding: 0 9px;
+                height: 26px;
+                padding: 0 10px;
                 border: 1px solid #cbd5e1;
-                border-radius: 5px;
+                border-radius: 6px;
                 background: #ffffff;
-                color: #111827;
+                color: #0f172a;
                 font-size: 12px;
                 font-weight: 500;
             }}
@@ -1873,24 +2167,66 @@ class MainWindow(QMainWindow):
                 background: #e2e8f0;
             }}
             QPushButton:disabled {{
-                color: #9ca3af;
+                color: #94a3b8;
                 background: #f8fafc;
                 border-color: #e2e8f0;
             }}
             QPushButton#PrimaryBtn {{
-                background: #2563eb; color: #ffffff; border-color: #2563eb; font-weight: 600;
+                height: 28px;
+                padding: 0 11px;
+                background: #2563eb;
+                color: #ffffff;
+                border: 1px solid #1d4ed8;
+                font-weight: 600;
             }}
-            QPushButton#PrimaryBtn:hover {{ background: #1d4ed8; border-color: #1d4ed8; }}
+            QPushButton#PrimaryBtn:hover {{ background: #1d4ed8; border-color: #1e40af; }}
             QPushButton#SuccessBtn {{
-                background: #16a34a; color: #ffffff; border-color: #16a34a; font-weight: 600;
+                height: 28px;
+                padding: 0 11px;
+                background: #059669;
+                color: #ffffff;
+                border: 1px solid #047857;
+                font-weight: 600;
             }}
-            QPushButton#SuccessBtn:hover {{ background: #15803d; border-color: #15803d; }}
+            QPushButton#SuccessBtn:hover {{ background: #047857; border-color: #065f46; }}
+            QPushButton#DxfBtn {{
+                height: 28px;
+                padding: 0 11px;
+                background: #0f766e;
+                color: #ffffff;
+                border: 1px solid #115e59;
+                font-weight: 600;
+            }}
+            QPushButton#DxfBtn:hover {{ background: #115e59; border-color: #134e4a; }}
             QPushButton#BatchBtn {{
-                background: #4f46e5; color: #ffffff; border-color: #4f46e5; font-weight: 600;
+                height: 28px;
+                padding: 0 10px;
+                background: #5b21b6;
+                color: #ffffff;
+                border: 1px solid #4c1d95;
+                font-weight: 600;
             }}
-            QPushButton#BatchBtn:hover {{ background: #4338ca; border-color: #4338ca; }}
+            QPushButton#BatchBtn:hover {{ background: #4c1d95; border-color: #3b0764; }}
+            QPushButton#IconBtn, QPushButton#IconBtnDanger, QPushButton#IconToggleBlue {{
+                padding: 0px;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                background: transparent;
+            }}
+            QPushButton#IconBtn:hover, QPushButton#IconToggleBlue:hover {{
+                background: #e9eff7;
+                border-color: #cbd5e1;
+            }}
+            QPushButton#IconBtnDanger:hover {{
+                background: #fee2e2;
+                border-color: #fca5a5;
+            }}
+            QPushButton#IconToggleBlue:checked {{
+                background: #dbeafe;
+                border: 1.5px solid #2563eb;
+            }}
             QPushButton#TogglePill {{
-                height: 24px;
+                height: 26px;
                 padding: 0 8px;
                 border: 1px solid #cbd5e1;
                 border-radius: 5px;
@@ -1901,66 +2237,81 @@ class MainWindow(QMainWindow):
             }}
             QPushButton#TogglePill:hover {{
                 background: #f1f5f9;
-                color: #111827;
+                color: #0f172a;
             }}
             QPushButton#TogglePill:checked {{
                 background: #dbeafe;
-                border: 1px solid #2563eb;
+                border: 1.5px solid #2563eb;
                 color: #1d4ed8;
                 font-weight: 600;
             }}
             QPushButton#OsnapPill {{
-                height: 24px;
+                height: 26px;
                 padding: 0 8px;
-                border: 1px solid #cbd5e1;
-                border-radius: 5px;
-                background: #f8fafc;
-                color: #64748b;
-                font-size: 11.5px;
-                font-weight: 700;
-            }}
-            QPushButton#OsnapPill:checked {{
-                background: #dcfce7;
-                border: 1px solid #16a34a;
-                color: #15803d;
-                font-weight: 700;
-            }}
-            QToolButton {{
-                height: 24px;
-                padding: 0 6px;
                 border: 1px solid transparent;
                 border-radius: 5px;
                 background: transparent;
-                color: #111827;
-                font-size: 12px;
-                font-weight: 500;
-            }}
-            QToolButton:hover {{
-                background: #f1f5f9;
-                border-color: #cbd5e1;
-            }}
-            QToolButton:checked {{
-                background: #dbeafe;
-                border: 1px solid #2563eb;
-                color: #1d4ed8;
+                color: #475569;
+                font-size: 11px;
                 font-weight: 700;
             }}
-            /* Uniform unbroken rounded outer border with high-contrast nested inner pill button */
+            QPushButton#OsnapPill:hover {{
+                background: #e9eff7;
+                border-color: #cbd5e1;
+            }}
+            QPushButton#OsnapPill:checked {{
+                background: #d1fae5;
+                border: 1.5px solid #059669;
+                color: #047857;
+                font-weight: 700;
+            }}
+            QToolButton {{
+                padding: 0px;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                background: transparent;
+                color: #0f172a;
+            }}
+            QToolButton:hover {{
+                background: #e9eff7;
+                border-color: #cbd5e1;
+            }}
+            QToolButton#ToolBtnBlue:checked {{
+                background: #dbeafe;
+                border: 1.5px solid #2563eb;
+            }}
+            QToolButton#ToolBtnCyan:checked {{
+                background: #e0f2fe;
+                border: 1.5px solid #0284c7;
+            }}
+            QToolButton#ToolBtnRed:checked {{
+                background: #fee2e2;
+                border: 1.5px solid #dc2626;
+            }}
+            QToolButton#ToolBtnEmerald:checked {{
+                background: #d1fae5;
+                border: 1.5px solid #059669;
+            }}
+            /* Unified Swiss CAD Precision Dropdown (crisp vector chevron painted by FluentComboBox) */
             QComboBox {{
                 combobox-popup: 0;
-                height: 24px;
-                padding: 0 24px 0 7px;
+                height: 26px;
+                padding: 0 24px 0 8px;
                 border: 1px solid #cbd5e1;
                 border-radius: 5px;
                 background: #ffffff;
-                color: #111827;
-                font-size: 12px;
+                color: #0f172a;
+                font-size: 11.5px;
+                font-weight: 600;
             }}
             QComboBox:hover {{
+                background: #f8fafc;
                 border-color: #94a3b8;
             }}
-            QComboBox:focus {{
+            QComboBox:focus, QComboBox:on {{
                 border: 1.5px solid #2563eb;
+                background: #eff6ff;
+                color: #1d4ed8;
             }}
             QComboBox:disabled {{
                 background: #f1f5f9;
@@ -1970,37 +2321,22 @@ class MainWindow(QMainWindow):
             QComboBox::drop-down {{
                 subcontrol-origin: padding;
                 subcontrol-position: center right;
-                width: 18px;
-                height: 18px;
-                margin: 2px 2px 2px 0px;
-                border: 1px solid #b8c4d6;
-                border-radius: 4px;
-                background: #dbe3ef;
-            }}
-            QComboBox::drop-down:hover {{
-                background: #c4d1e5;
-                border-color: #94a3b8;
-            }}
-            QComboBox::drop-down:on {{
-                background: #bfdbfe;
-                border-color: #2563eb;
-            }}
-            QComboBox::drop-down:disabled {{
-                background: #e9eef5;
-                border-color: #dce3ed;
+                width: 22px;
+                border: none;
+                background: transparent;
             }}
             QComboBox::down-arrow {{
-                image: url("{down_icon}");
-                width: 9px;
-                height: 9px;
+                image: none;
+                width: 0px;
+                height: 0px;
             }}
             QComboBox QAbstractItemView {{
                 background: #ffffff;
-                color: #111827;
-                selection-background-color: #2563eb;
-                selection-color: #ffffff;
+                color: #0f172a;
+                selection-background-color: #eff6ff;
+                selection-color: #1d4ed8;
                 border: 1px solid #cbd5e1;
-                border-radius: 4px;
+                border-radius: 6px;
                 outline: none;
             }}
             QSpinBox, QDoubleSpinBox {{
@@ -3386,6 +3722,7 @@ class MainWindow(QMainWindow):
         )
 
         self.btn_export.setEnabled(False)
+        self.btn_export_dxf.setEnabled(False)
         self.btn_batch_overlay.setEnabled(False)
 
         worker_doc_mgr = PDFDocumentManager()
@@ -3412,10 +3749,154 @@ class MainWindow(QMainWindow):
         self._export_worker.failed.connect(lambda err: self._on_export_failed(err, worker_doc_mgr))
         self._export_worker.start()
 
+    def export_dxf_dialog(self) -> None:
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Export AutoCAD DXF",
+                "A Batch Overlay job is currently running in the background.\n"
+                "Please wait for it to finish or cancel it before exporting.",
+            )
+            return
+        if (self._export_worker is not None and self._export_worker.isRunning()) or (
+            self._dxf_worker is not None and self._dxf_worker.isRunning()
+        ):
+            QMessageBox.information(self, "Export AutoCAD DXF", "An export is already in progress.")
+            return
+        if not self.layers:
+            QMessageBox.information(self, "Export AutoCAD DXF", "Please add at least 1 PDF file first.")
+            return
+        if not any(l.visible for l in self.layers):
+            QMessageBox.warning(self, "Export AutoCAD DXF", "Please check at least 1 visible layer to export.")
+            return
+
+        if self.current_project_path:
+            proj_dir = os.path.dirname(self.current_project_path)
+            proj_stem = os.path.splitext(os.path.basename(self.current_project_path))[0]
+            default_name = os.path.join(proj_dir, f"{proj_stem}_Overlay_Blocks.dxf")
+        else:
+            default_name = "Overlay_Blocks_1to1.dxf"
+
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Export AutoCAD DXF (1 Layer = 1 Block)", default_name, "AutoCAD DXF Files (*.dxf)"
+        )
+        if not out_path:
+            return
+        if not out_path.lower().endswith(".dxf"):
+            out_path += ".dxf"
+
+        self.canvas.sync_anchored_dimensions()
+        layers_copy = [LayerModel.from_dict(l.to_dict()) for l in self.layers]
+        dims_copy = [DimensionItem.from_dict(d.to_dict()) for d in self.dimensions]
+        notes_copy = [TextNoteItem.from_dict(n.to_dict()) for n in self.text_notes]
+        export_dims = self.chk_export_dims.isChecked()
+
+        visible_count = sum(1 for l in layers_copy if l.visible)
+        self.progress_card.start(
+            "Exporting AutoCAD DXF",
+            total=max(1, visible_count) + (1 if export_dims else 0) + 1,
+            detail="Building AutoCAD Blocks (1 Layer = 1 Block)...",
+            cancellable=True,
+        )
+
+        self.btn_export.setEnabled(False)
+        self.btn_export_dxf.setEnabled(False)
+        self.btn_batch_overlay.setEnabled(False)
+
+        worker_doc_mgr = PDFDocumentManager()
+        self._dxf_worker = DxfExportWorker(
+            output_path=out_path,
+            layers=layers_copy,
+            dimensions=dims_copy,
+            text_notes=notes_copy,
+            doc_manager=worker_doc_mgr,
+            include_hidden_layers=False,
+            export_dimensions=export_dims,
+        )
+        self._dxf_worker.progress.connect(self._on_export_progress)
+        self._dxf_worker.finished_ok.connect(
+            lambda summary, p: self._on_dxf_export_done(summary, p, worker_doc_mgr)
+        )
+        self._dxf_worker.cancelled.connect(lambda: self._on_dxf_export_cancelled(worker_doc_mgr))
+        self._dxf_worker.failed.connect(lambda err: self._on_dxf_export_failed(err, worker_doc_mgr))
+        self._dxf_worker.start()
+
+    def _on_dxf_export_cancelled(self, worker_doc_mgr: PDFDocumentManager) -> None:
+        worker_doc_mgr.close_all()
+        elapsed = self.progress_card.finish()
+        self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
+        self._dxf_worker = None
+        self.set_status(f"AutoCAD DXF export cancelled after {elapsed:.1f}s.")
+
+    def _on_dxf_export_done(
+        self, summary: dict, path: str, worker_doc_mgr: PDFDocumentManager
+    ) -> None:
+        worker_doc_mgr.close_all()
+        elapsed = self.progress_card.finish()
+        self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
+        self._dxf_worker = None
+
+        blocks = int(summary.get("blocks", 0))
+        entities = int(summary.get("entities", 0))
+        dims = int(summary.get("dims", 0))
+        notes = int(summary.get("notes", 0))
+        size_mb = os.path.getsize(path) / (1024 * 1024) if os.path.exists(path) else 0.0
+        self.set_status(
+            f"Exported AutoCAD DXF '{os.path.basename(path)}' in {elapsed:.1f}s "
+            f"({blocks} Blocks, {entities:,} entities, {size_mb:.2f} MB)."
+        )
+
+        extra_bits = []
+        if dims:
+            extra_bits.append(f"{dims} dimension(s)")
+        if notes:
+            extra_bits.append(f"{notes} text note(s)")
+        extra_str = (" + " + ", ".join(extra_bits)) if extra_bits else ""
+
+        box = QMessageBox(self)
+        box.setWindowTitle("AutoCAD DXF Export Successful")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(
+            f"<b>Successfully exported 1:1 AutoCAD R2018 DXF!</b><br><br>"
+            f"<b>File:</b> {path}<br>"
+            f"<b>File Size:</b> {size_mb:.2f} MB &nbsp;•&nbsp; <b>Time:</b> {elapsed:.1f}s<br>"
+            f"<b>AutoCAD Blocks:</b> {blocks} block(s) (1 PDF Layer = 1 Block + Override TrueColor){extra_str}<br>"
+            f"<b>Vector & Text Entities:</b> {entities:,} (1:1 Millimeters)<br><br>"
+            "Open directly in <b>AutoCAD / BricsCAD / ZWCAD / Revit</b> — each PDF layer is a clean "
+            "named Block on its matching colored CAD Layer."
+        )
+        btn_open = box.addButton("Open DXF", QMessageBox.ButtonRole.AcceptRole)
+        btn_folder = box.addButton("Open Folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_open:
+            self._open_local_path(path)
+        elif clicked == btn_folder:
+            self._open_local_path(os.path.dirname(path))
+
+    def _on_dxf_export_failed(self, err: str, worker_doc_mgr: PDFDocumentManager) -> None:
+        worker_doc_mgr.close_all()
+        self.progress_card.finish()
+        self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
+        self.btn_batch_overlay.setEnabled(True)
+        self._dxf_worker = None
+        self.set_status("AutoCAD DXF export failed.")
+        QMessageBox.critical(self, "AutoCAD DXF Export Error", f"Failed to export AutoCAD DXF:\n\n{err}")
+
     def _on_progress_cancel_requested(self) -> None:
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.request_cancel()
             self.set_status("Cancelling PDF export...")
+        elif self._dxf_worker is not None and self._dxf_worker.isRunning():
+            self._dxf_worker.request_cancel()
+            self.set_status("Cancelling AutoCAD DXF export...")
         elif self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.request_cancel()
             self.set_status("Cancelling Batch Overlay (stopping after active pairs)...")
@@ -3428,6 +3909,7 @@ class MainWindow(QMainWindow):
         worker_doc_mgr.close_all()
         elapsed = self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
         self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
         self.set_status(f"PDF export cancelled after {elapsed:.1f}s.")
@@ -3446,6 +3928,7 @@ class MainWindow(QMainWindow):
         worker_doc_mgr.close_all()
         elapsed = self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
         self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
 
@@ -3490,6 +3973,7 @@ class MainWindow(QMainWindow):
         worker_doc_mgr.close_all()
         self.progress_card.finish()
         self.btn_export.setEnabled(True)
+        self.btn_export_dxf.setEnabled(True)
         self.btn_batch_overlay.setEnabled(True)
         self._export_worker = None
         self.set_status("Export failed.")
@@ -3514,11 +3998,13 @@ class MainWindow(QMainWindow):
                 "Monitor progress in the Floating Progress Card or click Cancel to stop it.",
             )
             return
-        if self._export_worker is not None and self._export_worker.isRunning():
+        if (self._export_worker is not None and self._export_worker.isRunning()) or (
+            self._dxf_worker is not None and self._dxf_worker.isRunning()
+        ):
             QMessageBox.information(
                 self,
                 "Export Running",
-                "Please wait for the current PDF export to finish before starting Batch Overlay.",
+                "Please wait for the current export to finish before starting Batch Overlay.",
             )
             return
 
@@ -3688,6 +4174,9 @@ class MainWindow(QMainWindow):
         if self._export_worker is not None and self._export_worker.isRunning():
             self._export_worker.request_cancel()
             self._export_worker.wait(3000)
+        if self._dxf_worker is not None and self._dxf_worker.isRunning():
+            self._dxf_worker.request_cancel()
+            self._dxf_worker.wait(3000)
         for idx in range(len(self._tabs)):
             if not self._confirm_close_tab(idx):
                 return
@@ -3795,12 +4284,14 @@ class MainWindow(QMainWindow):
             return
 
         running_batch = self._batch_worker is not None and self._batch_worker.isRunning()
-        running_export = self._export_worker is not None and self._export_worker.isRunning()
+        running_export = (self._export_worker is not None and self._export_worker.isRunning()) or (
+            self._dxf_worker is not None and self._dxf_worker.isRunning()
+        )
         if running_batch or running_export:
             reply = QMessageBox.question(
                 self,
                 "Background Job Running",
-                "A PDF export / Batch Overlay job is still running in the background.\n\n"
+                "An export / Batch Overlay job is still running in the background.\n\n"
                 "Cancel the job and exit?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
@@ -3811,9 +4302,12 @@ class MainWindow(QMainWindow):
             if running_batch and self._batch_worker is not None:
                 self._batch_worker.request_cancel()
                 self._batch_worker.wait(3000)
-            if running_export and self._export_worker is not None:
+            if self._export_worker is not None and self._export_worker.isRunning():
                 self._export_worker.request_cancel()
                 self._export_worker.wait(3000)
+            if self._dxf_worker is not None and self._dxf_worker.isRunning():
+                self._dxf_worker.request_cancel()
+                self._dxf_worker.wait(3000)
 
         for idx in range(len(self._tabs)):
             if not self._confirm_close_tab(idx):

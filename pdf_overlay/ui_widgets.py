@@ -48,29 +48,30 @@ def _apply_win11_rounded_corners(widget: QWidget) -> None:
 FLUENT_MENU_QSS = """
 QMenu {
     background-color: #ffffff;
-    color: #111827;
+    color: #0f172a;
     border: 1px solid #cbd5e1;
-    padding: 5px;
+    padding: 4px;
     font-size: 12px;
 }
 QMenu::item {
     background-color: transparent;
-    color: #111827;
-    padding: 6px 26px 6px 12px;
+    color: #1e293b;
+    padding: 6px 26px 6px 10px;
     margin: 1px 0px;
     border-radius: 5px;
+    font-weight: 500;
 }
 QMenu::item:selected {
     background-color: #eff6ff;
     color: #1d4ed8;
 }
 QMenu::item:disabled {
-    color: #9ca3af;
+    color: #94a3b8;
 }
 QMenu::separator {
     height: 1px;
-    background: #e5e7eb;
-    margin: 4px 8px;
+    background: #e2e8f0;
+    margin: 4px 6px;
 }
 QMenu::indicator {
     width: 14px;
@@ -82,7 +83,7 @@ QMenu::indicator {
 FLUENT_COMBO_POPUP_QSS = """
 QListView {
     background-color: #ffffff;
-    color: #111827;
+    color: #0f172a;
     border: 1px solid #cbd5e1;
     padding: 4px;
     outline: none;
@@ -90,13 +91,13 @@ QListView {
 }
 QListView::item {
     background-color: transparent;
-    color: #111827;
-    padding: 0px 10px;
+    color: #1e293b;
+    padding: 0px 8px 0px 24px;
     border-radius: 5px;
 }
 QListView::item:hover {
     background-color: #f1f5f9;
-    color: #111827;
+    color: #0f172a;
 }
 QListView::item:selected {
     background-color: #eff6ff;
@@ -107,17 +108,66 @@ QListView::item:selected {
 
 
 class FluentItemDelegate(QStyledItemDelegate):
-    """Provides explicit fixed row height so FluentComboBox popup rows NEVER overlap vertically."""
+    """Fixed-height Swiss CAD Precision row delegate with crisp vector checkmark on the active item."""
 
     ROW_HEIGHT: int = 28
 
+    def __init__(self, combo: Optional[QComboBox] = None, parent=None) -> None:
+        super().__init__(parent)
+        self._combo = combo
+
     def sizeHint(self, option, index) -> QSize:
         sz = super().sizeHint(option, index)
-        return QSize(sz.width() + 24, self.ROW_HEIGHT)
+        return QSize(sz.width() + 34, self.ROW_HEIGHT)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        from PySide6.QtWidgets import QStyle
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        is_current = self._combo is not None and index.row() == self._combo.currentIndex()
+        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+
+        if is_current or is_sel:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#eff6ff"))
+            painter.drawRoundedRect(QRectF(rect), 5.0, 5.0)
+        elif is_hover:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#f1f5f9"))
+            painter.drawRoundedRect(QRectF(rect), 5.0, 5.0)
+
+        if is_current:
+            chk_pen = QPen(
+                QColor("#2563eb"),
+                1.8,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(chk_pen)
+            cx = rect.left() + 8.0
+            cy = rect.center().y()
+            painter.drawLine(QPointF(cx, cy + 0.5), QPointF(cx + 3.0, cy + 3.5))
+            painter.drawLine(QPointF(cx + 3.0, cy + 3.5), QPointF(cx + 8.5, cy - 3.0))
+
+        text_rect = rect.adjusted(22, 0, -8, 0)
+        f = QFont(option.font)
+        f.setWeight(QFont.Weight.DemiBold if is_current else QFont.Weight.Medium)
+        painter.setFont(f)
+        painter.setPen(QColor("#1d4ed8") if is_current else QColor("#1e293b"))
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+        )
+        painter.restore()
 
 
 class FluentMenu(QMenu):
-    """Windows 11 DWM hardware-rounded popup menu (zero black-corner flash)."""
+    """Windows 11 DWM hardware-rounded Swiss CAD Precision stack menu (zero black-corner flash)."""
 
     def __init__(self, title: str = "", parent=None) -> None:
         super().__init__(title, parent)
@@ -130,21 +180,23 @@ class FluentMenu(QMenu):
 
 class FluentComboBox(QComboBox):
     """
-    Windows 11 Fluent-style dropdown:
-    - Always opens cleanly BELOW the button (combobox-popup: 0).
-    - Uses native Win11 DWM rounded corners (opaque HWND -> zero black-corner flash!).
-    - Crisp fixed-height rows with zero overlap and soft rounded hover pills.
+    Swiss CAD Precision unified dropdown:
+    - Crisp vector chevron painted directly via QPainter (zero blurry PNG!).
+    - Always opens cleanly BELOW the button with Win11 DWM 8px rounded corners.
+    - Unified Stack Menu popup with fixed 28px rows, active Cobalt tint & vector checkmark.
     """
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._popup_open = False
         view = QListView(self)
         view.setFrameShape(QFrame.Shape.NoFrame)
         view.setUniformItemSizes(True)
         view.setSpacing(2)
+        view.setMouseTracking(True)
         view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        view.setItemDelegate(FluentItemDelegate(view))
+        view.setItemDelegate(FluentItemDelegate(combo=self, parent=view))
         view.setStyleSheet(FLUENT_COMBO_POPUP_QSS)
         self.setView(view)
 
@@ -152,16 +204,41 @@ class FluentComboBox(QComboBox):
         popup.setStyleSheet("background-color: #ffffff; border: none;")
 
     def showPopup(self) -> None:
+        self._popup_open = True
+        self.update()
         popup = self.view().window()
         _apply_win11_rounded_corners(popup)
         super().showPopup()
         _apply_win11_rounded_corners(popup)
-        min_w = max(self.width(), self.view().sizeHintForColumn(0) + 32, 112)
+        min_w = max(self.width(), self.view().sizeHintForColumn(0) + 42, 120)
         vis_rows = min(self.count(), self.maxVisibleItems(), 10)
-        target_h = vis_rows * (FluentItemDelegate.ROW_HEIGHT + 4) + 12
+        target_h = vis_rows * (FluentItemDelegate.ROW_HEIGHT + 2) + 12
         popup.setFixedSize(min_w, target_h)
         below = self.mapToGlobal(QPoint(0, self.height() + 3))
         popup.move(below)
+
+    def hidePopup(self) -> None:
+        self._popup_open = False
+        super().hidePopup()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        # Overlay crisp vector chevron (rotates 180 deg when open) — eliminates blurry PNG arrows!
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() - 12.0
+        cy = self.height() * 0.5
+        col = QColor("#2563eb") if self._popup_open else (QColor("#94a3b8") if not self.isEnabled() else QColor("#64748b"))
+        pen = QPen(col, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if self._popup_open:
+            painter.drawLine(QPointF(cx - 3.6, cy + 1.6), QPointF(cx, cy - 2.0))
+            painter.drawLine(QPointF(cx, cy - 2.0), QPointF(cx + 3.6, cy + 1.6))
+        else:
+            painter.drawLine(QPointF(cx - 3.6, cy - 1.6), QPointF(cx, cy + 2.0))
+            painter.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 3.6, cy - 1.6))
+        painter.end()
 
 
 class CenteredVectorButton(QPushButton):
