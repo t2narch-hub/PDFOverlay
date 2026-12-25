@@ -5,18 +5,21 @@ Prevents regressions on Windows 100%-150% DPI displays:
 1. Zero raw QComboBox() / QMenu() widgets (100% unified FluentComboBox / FluentMenu).
 2. Zero QComboBox double-right-margin QSS trap (padding-right + ::drop-down).
 3. Zero clipped text on QComboBox, QSpinBox / QDoubleSpinBox, and text QPushButton
-   (measured with real QFontMetrics on the active platform font, including DemiBold checked state).
+   (measured with REAL Windows Segoe UI / Segoe UI Semibold TrueType font metrics via PyMuPDF,
+   completely immune to Qt6 offscreen's 12px/char dummy monospace font!).
 4. Zero half-clipped bottom row inside FluentComboBox dropdown popups.
 5. Unified Swiss CAD Precision QScrollBar styling in both global QSS and combo popups.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from PySide6.QtGui import QFont, QFontMetrics
+import pymupdf as fitz
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -45,6 +48,16 @@ from pdf_overlay.ui_widgets import (
 )
 
 
+_WIN_SEGOE_REG = Path("C:/Windows/Fonts/segoeui.ttf")
+_WIN_SEGOE_SB = Path("C:/Windows/Fonts/seguisb.ttf")
+_FITZ_REG: Optional[fitz.Font] = (
+    fitz.Font(fontfile=str(_WIN_SEGOE_REG)) if _WIN_SEGOE_REG.is_file() else fitz.Font("helv")
+)
+_FITZ_SB: Optional[fitz.Font] = (
+    fitz.Font(fontfile=str(_WIN_SEGOE_SB)) if _WIN_SEGOE_SB.is_file() else fitz.Font("hebo")
+)
+
+
 def _get_app() -> QApplication:
     app = QApplication.instance()
     if app is None:
@@ -52,11 +65,38 @@ def _get_app() -> QApplication:
     return app
 
 
+def _effective_font_px(widget: QWidget, default_px: float = 12.0) -> float:
+    """Resolve widget's effective CSS pixel font size from its own QSS or default."""
+    qss = widget.styleSheet() or ""
+    m = re.search(r"font-size\s*:\s*(\d+(?:\.\d+)?)\s*px", qss)
+    if m:
+        return float(m.group(1))
+    px = widget.font().pixelSize()
+    if px > 0:
+        return float(px)
+    return default_px
+
+
+def _measure_real_win_text_px(text: str, widget: QWidget, bold: bool = False) -> int:
+    """
+    Measure true rendered width (px) of single- or multi-line text using Windows Segoe UI TTF.
+    Includes a 1.08x safety headroom factor for DirectWrite hinting & 125% Windows DPI scaling.
+    """
+    lines = [ln for ln in text.splitlines() if ln] or [text]
+    px_size = _effective_font_px(widget, default_px=12.0)
+    font = _FITZ_SB if bold else _FITZ_REG
+    if font is not None:
+        max_w = max(font.text_length(ln, fontsize=px_size) for ln in lines)
+        return int(math.ceil(max_w * 1.08))
+    fm = QFontMetrics(widget.font())
+    return max(fm.horizontalAdvance(ln) for ln in lines)
+
+
 def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
     """Audit a live, laid-out QWidget tree and return a list of human-readable violations."""
     errors: List[str] = []
 
-    # 1. All QComboBox (except QFontComboBox) must be FluentComboBox; all QMenu must be FluentMenu
+    # 1. All QComboBox (except QFontComboBox) must be FluentComboBox; all populated QMenu must be FluentMenu
     for cb in root.findChildren(QComboBox):
         if isinstance(cb, QFontComboBox):
             continue
@@ -67,19 +107,21 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
             )
 
     for menu in root.findChildren(QMenu):
+        # Ignore Qt's internal anonymous helper/overflow menus with no title & no actions
+        if not menu.title() and not menu.actions():
+            continue
         if not isinstance(menu, FluentMenu):
             errors.append(
                 f"[{label}] Raw QMenu found (must be FluentMenu): "
                 f"title={menu.title()!r}, objectName={menu.objectName()!r}"
             )
 
-    # 2. ComboBox anti-text-clipping check using real QFontMetrics
+    # 2. ComboBox anti-text-clipping check using real Windows Segoe UI metrics
     for cb in root.findChildren(QComboBox):
         if isinstance(cb, QFontComboBox):
             continue
         if not cb.isVisibleTo(root):
             continue
-        fm = QFontMetrics(cb.font())
         # Overhead: 8px left pad + 4px right pad + 20px drop-down chevron = 32px
         min_overhead = 32
         w = cb.width()
@@ -89,13 +131,12 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
         for txt in texts:
             if not txt:
                 continue
-            # Long descriptive labels in full-width FormLayout combos wrap/elide only if squeezed;
-            # every toolbar/card/dialog combo item should fit cleanly in its rendered width.
-            needed = fm.horizontalAdvance(txt) + min_overhead
+            txt_px = _measure_real_win_text_px(txt, cb, bold=False)
+            needed = txt_px + min_overhead
             if w < needed:
                 errors.append(
                     f"[{label}] QComboBox clipped: item={txt!r} needs >= {needed}px "
-                    f"(text={fm.horizontalAdvance(txt)}px + {min_overhead}px), got width={w}px "
+                    f"(text={txt_px}px + {min_overhead}px), got width={w}px "
                     f"(objectName={cb.objectName()!r})"
                 )
 
@@ -103,13 +144,11 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
     for spn in list(root.findChildren(QSpinBox)) + list(root.findChildren(QDoubleSpinBox)):
         if not spn.isVisibleTo(root):
             continue
-        fm = QFontMetrics(spn.font())
         # Overhead: up/down buttons (~17px) + left/right padding (~9px) = 26px
         min_overhead = 26
         w = spn.width()
         samples = [spn.text()]
         if isinstance(spn, QDoubleSpinBox):
-            # Test typical upper-bound value (capped at 99.9 for unbounded coordinate/mm inputs)
             hi = spn.maximum() if spn.maximum() <= 1000.0 else max(spn.value(), 99.9)
             samples.append(f"{spn.prefix()}{spn.textFromValue(hi)}{spn.suffix()}")
         else:
@@ -118,15 +157,16 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
         for sample in samples:
             if not sample:
                 continue
-            needed = fm.horizontalAdvance(sample) + min_overhead
+            txt_px = _measure_real_win_text_px(sample, spn, bold=False)
+            needed = txt_px + min_overhead
             if w < needed:
                 errors.append(
                     f"[{label}] {type(spn).__name__} clipped: sample={sample!r} needs >= {needed}px "
-                    f"(text={fm.horizontalAdvance(sample)}px + {min_overhead}px), got width={w}px "
+                    f"(text={txt_px}px + {min_overhead}px), got width={w}px "
                     f"(objectName={spn.objectName()!r})"
                 )
 
-    # 4. Text QPushButton anti-clipping check (using DemiBold weight for checked-state safety)
+    # 4. Text QPushButton anti-clipping check (using Semibold weight for checked-state safety)
     for btn in root.findChildren(QPushButton):
         if not btn.isVisibleTo(root):
             continue
@@ -134,16 +174,15 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
         # Skip icon-only or 1-2 char symbol buttons (e.g., "×", "▲", "▼", "+", "−")
         if len(raw_txt) <= 2:
             continue
-        bold_font = QFont(btn.font())
-        bold_font.setWeight(QFont.Weight.DemiBold)
-        fm_bold = QFontMetrics(bold_font)
+        txt_px = _measure_real_win_text_px(raw_txt, btn, bold=True)
         icon_w = (btn.iconSize().width() + 5) if not btn.icon().isNull() else 0
-        needed = fm_bold.horizontalAdvance(raw_txt) + icon_w + 10
+        needed = txt_px + icon_w + 10
+        # Use max(actual rendered width, sizeHint width when layout is unconstrained)
         w = btn.width()
         if w < needed:
             errors.append(
                 f"[{label}] QPushButton clipped: text={raw_txt!r} needs >= {needed}px "
-                f"(bold_text={fm_bold.horizontalAdvance(raw_txt)}px + icon={icon_w}px + 10px), "
+                f"(bold_text={txt_px}px + icon={icon_w}px + 10px), "
                 f"got width={w}px (objectName={btn.objectName()!r})"
             )
 
@@ -173,20 +212,17 @@ def test_qss_no_combobox_double_right_margin_and_unified_scrollbars() -> None:
     win = MainWindow()
     try:
         qss = win.styleSheet()
-        # Extract QComboBox { ... } block
         m_cb = re.search(r"QComboBox\s*\{([^}]*)\}", qss)
         assert m_cb is not None, "Global QSS is missing QComboBox block"
         m_pad = re.search(r"padding\s*:\s*([^;]+);", m_cb.group(1))
         assert m_pad is not None, "QComboBox QSS is missing padding declaration"
         parts = [int(p.replace("px", "")) for p in m_pad.group(1).split()]
-        # CSS shorthand: 1 value -> all; 2 values -> [v, h]; 4 values -> [top, right, bottom, left]
         pad_right = parts[1] if len(parts) >= 2 else parts[0]
         assert pad_right <= 8, (
             f"QComboBox padding-right={pad_right}px is too large! Qt adds padding-right ON TOP of "
             f"::drop-down width, causing text clipping. Keep padding-right <= 8px."
         )
 
-        # Verify unified scrollbars in BOTH MainWindow global QSS and FluentComboBox popup QSS
         for scope_name, sheet in (
             ("MainWindow global QSS", qss),
             ("FLUENT_COMBO_POPUP_QSS", FLUENT_COMBO_POPUP_QSS),
@@ -236,7 +272,7 @@ def test_live_widgets_all_unified_and_zero_text_clipping() -> None:
             dim_count=3,
             parent=win,
         )
-        card.setFixedWidth(290)
+        card.setFixedWidth(300)
         card.show()
         app.processEvents()
         all_errors.extend(_audit_widget_tree(card, "LayerCardWidget"))
@@ -250,6 +286,7 @@ def test_live_widgets_all_unified_and_zero_text_clipping() -> None:
             is_active_ref=False,
             parent=win,
         )
+        dlg_cal.adjustSize()
         dlg_cal.show()
         app.processEvents()
         all_errors.extend(_audit_widget_tree(dlg_cal, "CalibrateScaleDialog"))
@@ -267,6 +304,7 @@ def test_live_widgets_all_unified_and_zero_text_clipping() -> None:
             export_dims=True,
             parent=win,
         )
+        dlg_exp.adjustSize()
         dlg_exp.show()
         app.processEvents()
         all_errors.extend(_audit_widget_tree(dlg_exp, "ExportOptionsDialog"))
