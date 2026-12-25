@@ -159,7 +159,6 @@ class OverlayCanvasView(QWidget):
         self.snap_cen: bool = True
         self.snap_per: bool = True
         self.snap_axis: bool = True
-        self.snap_nea: bool = True
 
         # Default Dimension styling (sharp CAD defaults, supports down to 1pt!)
         self.dim_color: str = "#d90429"
@@ -651,7 +650,6 @@ class OverlayCanvasView(QWidget):
             ref_pt_sheet=ref_pt_sheet,
             enable_cen=self.snap_cen,
             enable_per=self.snap_per,
-            enable_nea=self.snap_nea,
         )
 
     def _effective_cursor_point(self, modifiers: Qt.KeyboardModifier) -> Tuple[float, float]:

@@ -398,13 +398,8 @@ class LayerCardWidget(QFrame):
         self.spn_op.setValue(layer.opacity)
         self.spn_op.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.spn_op.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.spn_op.setFixedWidth(44)
-        self.spn_op.setFixedHeight(19)
-        self.spn_op.setStyleSheet(
-            "QSpinBox { border: 1px solid #cbd5e1; border-radius: 4px; background: #ffffff; "
-            "padding: 0 3px 0 3px; font-size: 11px; font-weight: 500; color: #0f172a; }"
-            "QSpinBox:focus { border: 1px solid #2563eb; }"
-        )
+        self.spn_op.setFixedWidth(46)
+        self.spn_op.setStyleSheet(_NO_BTN_SPIN_QSS)
         self.spn_op.valueChanged.connect(self._on_op_changed)
         op_lay.addWidget(self.spn_op)
 
@@ -421,12 +416,16 @@ class LayerCardWidget(QFrame):
         self.clip_sub_frame = QFrame()
         self.clip_sub_frame.setObjectName("ClipSubLayer")
         self.clip_sub_frame.setStyleSheet(
-            "#ClipSubLayer { background: #ecfeff; border: 1px solid #a5f3fc; "
-            "border-left: 3px solid #0891b2; border-radius: 5px; }"
+            "#ClipSubLayer { background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 5px; }"
         )
         clip_row = QHBoxLayout(self.clip_sub_frame)
         clip_row.setContentsMargins(6, 2, 5, 2)
-        clip_row.setSpacing(5)
+        clip_row.setSpacing(6)
+
+        clip_bar = QFrame()
+        clip_bar.setFixedSize(3, 14)
+        clip_bar.setStyleSheet("background: #0891b2; border: none; border-radius: 1px;")
+        clip_row.addWidget(clip_bar)
 
         self.lbl_clip_sub = QLabel()
         self.lbl_clip_sub.setStyleSheet("font-size: 11px; font-weight: 600; color: #0e7490; background: transparent;")
@@ -459,16 +458,16 @@ class LayerCardWidget(QFrame):
         self.dim_sub_frame = QFrame()
         self.dim_sub_frame.setObjectName("DimSubLayer")
         self.dim_sub_frame.setStyleSheet(
-            "#DimSubLayer { background: #f8fafc; border: 1px solid #e2e8f0; "
-            "border-left: 3px solid #ef4444; border-radius: 5px; }"
+            "#DimSubLayer { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 5px; }"
         )
         sub_row = QHBoxLayout(self.dim_sub_frame)
         sub_row.setContentsMargins(6, 3, 5, 3)
-        sub_row.setSpacing(5)
+        sub_row.setSpacing(6)
 
-        lbl_tree = QLabel("↳")
-        lbl_tree.setStyleSheet("font-size: 12px; font-weight: 700; color: #64748b; background: transparent;")
-        sub_row.addWidget(lbl_tree)
+        dim_bar = QFrame()
+        dim_bar.setFixedSize(3, 14)
+        dim_bar.setStyleSheet("background: #ef4444; border: none; border-radius: 1px;")
+        sub_row.addWidget(dim_bar)
 
         self.chk_dim_vis = QCheckBox()
         self.chk_dim_vis.setChecked(layer.dim_visible)

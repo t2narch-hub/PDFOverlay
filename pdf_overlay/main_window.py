@@ -1730,14 +1730,6 @@ class MainWindow(QMainWindow):
             checked=True,
             obj_name="IconToggleBlue",
         )
-        self.chk_snap_nea = self._make_icon_btn(
-            "snap_nea",
-            self._cad_tip("OSNAP: Nearest (NEA)", "", "Snap to the nearest point along any vector line or wall edge."),
-            lambda v: setattr(self.canvas, "snap_nea", v),
-            checkable=True,
-            checked=True,
-            obj_name="IconToggleBlue",
-        )
         tb.addWidget(
             self._make_tool_tray(
                 self.chk_osnap,
@@ -1747,7 +1739,6 @@ class MainWindow(QMainWindow):
                 self.chk_snap_cen,
                 self.chk_snap_per,
                 self.chk_snap_axis,
-                self.chk_snap_nea,
             )
         )
 

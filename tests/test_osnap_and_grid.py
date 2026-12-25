@@ -499,25 +499,23 @@ def test_osnap_mode_toggles_and_cross_layer_intersection(tmp_path: Path) -> None
         db.close()
 
     # 1. Independent CEN toggle
-    res_cen_on = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=True, enable_nea=False)
+    res_cen_on = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=True)
     assert res_cen_on is not None and res_cen_on[2] == "CEN"
-    res_cen_off = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=False, enable_nea=False)
+    res_cen_off = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=False)
     assert res_cen_off is None
 
-    # 2. Independent NEA toggle on open middle of segment (away from END and MID=300)
-    res_nea_on = vidx_a.find_snap_local_ex(180.0, 202.0, radius_local=10.0, enable_nea=True)
-    assert res_nea_on is not None and res_nea_on[2] == "NEA"
-    res_nea_off = vidx_a.find_snap_local_ex(180.0, 202.0, radius_local=10.0, enable_nea=False)
-    assert res_nea_off is None
+    # 2. Open middle of segment (away from END and MID=300) does NOT emit unwanted NEA snap
+    res_open = vidx_a.find_snap_local_ex(180.0, 202.0, radius_local=10.0)
+    assert res_open is None
 
     # 3. Independent PER toggle from ref_pt (180, 120) onto y=200 line
     res_per_on = vidx_a.find_snap_local_ex(
-        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=True, enable_nea=False
+        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=True
     )
     assert res_per_on is not None and res_per_on[2] == "PER"
     assert abs(res_per_on[0] - 180.0) < 0.2 and abs(res_per_on[1] - 200.0) < 0.2
     res_per_off = vidx_a.find_snap_local_ex(
-        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=False, enable_nea=False
+        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=False
     )
     assert res_per_off is None
 
@@ -538,7 +536,6 @@ def test_osnap_mode_toggles_and_cross_layer_intersection(tmp_path: Path) -> None
         enable_axis=False,
         enable_cen=False,
         enable_per=False,
-        enable_nea=False,
     )
     assert xsnap is not None
     assert xsnap.kind == "INT"

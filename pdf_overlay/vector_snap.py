@@ -712,7 +712,6 @@ class PageVectorIndex:
         ref_pt_local: Optional[Point2D] = None,
         enable_cen: Optional[bool] = None,
         enable_per: Optional[bool] = None,
-        enable_nea: Optional[bool] = None,
     ) -> Optional[Tuple[float, float, str, float, Optional[Segment], str]]:
         """Query best AutoCAD Osnap point in local page coordinates.
 
@@ -721,7 +720,6 @@ class PageVectorIndex:
         r = max(radius_local, 1e-4)
         use_cen = (enable_end or enable_mid) if enable_cen is None else enable_cen
         use_per = enable_axis if enable_per is None else enable_per
-        use_nea = enable_axis if enable_nea is None else enable_nea
 
         cand_indices = self._query_segment_indices(lx, ly, r)
 
@@ -794,7 +792,6 @@ class PageVectorIndex:
         best_mid = None
         best_per = None
         best_grid = None
-        best_nea = None
 
         # 1. Intersections: seg×seg (top 60), seg×circle, grid×grid, grid×seg
         if enable_int:
@@ -834,8 +831,7 @@ class PageVectorIndex:
                             if d <= r and (best_int is None or d < best_int[3]):
                                 best_int = (pt[0], pt[1], "INT", d, gseg, glbl)
 
-        # 2. Endpoints, Midpoints & Nearest on segment (top 96)
-        nea_max_r = r * 0.72
+        # 2. Endpoints & Midpoints (top 96)
         for d_line, cx, cy, seg in near_segs[:96]:
             x1, y1, x2, y2 = seg
             if enable_end:
@@ -850,8 +846,6 @@ class PageVectorIndex:
                 dm = math.hypot(mx - lx, my - ly)
                 if dm <= r and (best_mid is None or dm < best_mid[3]):
                     best_mid = (mx, my, "MID", dm, seg, "")
-            if use_nea and best_nea is None and d_line <= nea_max_r:
-                best_nea = (cx, cy, "NEA", d_line, seg, "")
 
         # Extra Bezier anchor endpoints
         if enable_end and self._pt_grid:
@@ -919,7 +913,7 @@ class PageVectorIndex:
                     best_grid = (pt_g[0], pt_g[1], "GRID", d, gseg, glbl)
 
         # Distance-weighted CAD priority: close END/INT directly under cursor always wins,
-        # while INT > END > QUA/CEN > MID > PER > GRID > NEA on ties.
+        # while INT > END > QUA/CEN > MID > PER > GRID on ties.
         bonuses = {
             "INT": r * 0.28,
             "END": r * 0.22,
@@ -928,11 +922,10 @@ class PageVectorIndex:
             "MID": r * 0.12,
             "PER": r * 0.10,
             "GRID": r * 0.08,
-            "NEA": 0.0,
         }
         best_cand = None
         best_score = float("inf")
-        for cand in (best_int, best_end, best_qua, best_cen, best_mid, best_per, best_grid, best_nea):
+        for cand in (best_int, best_end, best_qua, best_cen, best_mid, best_per, best_grid):
             if cand is None:
                 continue
             score = cand[3] - bonuses.get(cand[2], 0.0)
@@ -973,7 +966,6 @@ def find_snap_across_layers(
     ref_pt_sheet: Optional[Tuple[float, float]] = None,
     enable_cen: Optional[bool] = None,
     enable_per: Optional[bool] = None,
-    enable_nea: Optional[bool] = None,
 ) -> Optional[SnapResult]:
     """Find the closest / highest-priority vector snap across the given layers (including cross-layer INT)."""
     bonuses = {
@@ -985,7 +977,6 @@ def find_snap_across_layers(
         "PER": radius_sheet_pt * 0.10,
         "GRID": radius_sheet_pt * 0.08,
         "AXIS": radius_sheet_pt * 0.06,
-        "NEA": 0.0,
     }
     pref_bonus = radius_sheet_pt * 0.08
     best: Optional[SnapResult] = None
@@ -1018,7 +1009,6 @@ def find_snap_across_layers(
             ref_pt_local=ref_local,
             enable_cen=enable_cen,
             enable_per=enable_per,
-            enable_nea=enable_nea,
         )
         if res is None:
             continue

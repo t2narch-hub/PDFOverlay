@@ -170,23 +170,6 @@ def _draw_glyph(p: QPainter, name: str, color: QColor, size: float) -> None:
         p.drawLine(QPointF(3.8, 10.2), QPointF(9.6, 10.2))
         p.drawLine(QPointF(9.6, 10.2), QPointF(9.6, 16.0))
 
-    elif name == "snap_nea":
-        pen.setWidthF(1.75)
-        p.setPen(pen)
-        p.setBrush(QBrush(fill_soft))
-        p.drawPolygon(
-            QPolygonF(
-                [
-                    QPointF(4.2, 4.0),
-                    QPointF(15.8, 4.0),
-                    QPointF(10.0, 10.0),
-                    QPointF(15.8, 16.0),
-                    QPointF(4.2, 16.0),
-                    QPointF(10.0, 10.0),
-                ]
-            )
-        )
-
     elif name == "select":
         p.setBrush(QBrush(fill_soft))
         p.drawPolygon(
