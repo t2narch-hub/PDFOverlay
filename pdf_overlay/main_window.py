@@ -2441,83 +2441,110 @@ class MainWindow(QMainWindow):
 
         scroll.setWidget(strip)
         scroll.setVisible(False)
+        self._full_ribbon_strip = strip
         def _sync_ribbon_scroll_height(*_args) -> None:
             hbar = scroll.horizontalScrollBar()
             need_h = 117 if hbar.maximum() > 0 else 106
             if scroll.height() != need_h:
                 scroll.setFixedHeight(need_h)
         scroll.horizontalScrollBar().rangeChanged.connect(_sync_ribbon_scroll_height)
+        self._sync_ribbon_scroll_height = _sync_ribbon_scroll_height
         self._full_ribbon_scroll = scroll
         self._central_lay.insertWidget(0, scroll, 0)
 
     def set_toolbar_mode(self, mode: str, *, persist: bool = True) -> None:
-        """Switch cleanly between 'ribbon' (Show Full Ribbon) and 'compact' (Minimize to Panel Buttons)."""
+        """Switch atomically (zero-flicker) between 'ribbon' (Show Full Ribbon) and 'compact' (Minimize to Panel Buttons)."""
         mode = "ribbon" if str(mode).lower() == "ribbon" else "compact"
-        self._toolbar_mode = mode
         is_ribbon = mode == "ribbon"
+        self._toolbar_mode = mode
 
-        if is_ribbon:
-            # Move shared Export combos into Full Ribbon Col 2 (uniform 150px x 24px)
-            for cb, slot in (
-                (self.cmb_export_mode, self._ribbon_exp_mode_slot),
-                (self.cmb_dpi, self._ribbon_exp_dpi_slot),
-                (self.cmb_blend, self._ribbon_exp_blend_slot),
-            ):
-                cb.setFixedWidth(150)
-                cb.setFixedHeight(24)
-                slot.addWidget(cb)
+        self.setUpdatesEnabled(False)
+        self.canvas.setUpdatesEnabled(False)
+        try:
+            # Clear any leftover stretch spacer in _ribbon_dim_color_slot so repeated switches stay clean
+            for idx in range(self._ribbon_dim_color_slot.count() - 1, -1, -1):
+                item = self._ribbon_dim_color_slot.itemAt(idx)
+                if item is not None and item.widget() is None:
+                    self._ribbon_dim_color_slot.takeAt(idx)
 
-            # Move shared Dim Style controls into Full Ribbon Measure & Scale Col 3 & Col 4
-            self.cmb_dim_scale.setFixedWidth(96)
-            self.cmb_dim_tick.setFixedWidth(96)
-            self.cmb_dim_unit.setFixedWidth(96)
-            self._ribbon_dim_scale_slot.addWidget(self.cmb_dim_scale)
-            self._ribbon_dim_tick_slot.addWidget(self.cmb_dim_tick)
-            self._ribbon_dim_unit_slot.addWidget(self.cmb_dim_unit)
+            if is_ribbon:
+                # Move shared Export combos into Full Ribbon Col 2 (uniform 150px x 24px)
+                for cb, slot in (
+                    (self.cmb_export_mode, self._ribbon_exp_mode_slot),
+                    (self.cmb_dpi, self._ribbon_exp_dpi_slot),
+                    (self.cmb_blend, self._ribbon_exp_blend_slot),
+                ):
+                    cb.setFixedWidth(150)
+                    cb.setFixedHeight(24)
+                    slot.addWidget(cb)
 
-            self._ribbon_dim_fs_slot.addWidget(self._dim_fs_ico)
-            self._ribbon_dim_fs_slot.addWidget(self.spn_dim_fs)
-            self._ribbon_dim_lw_slot.addWidget(self._dim_lw_ico)
-            self._ribbon_dim_lw_slot.addWidget(self.spn_dim_lw)
-            self._ribbon_dim_color_slot.addWidget(self.btn_dim_color)
-            self._ribbon_dim_color_slot.addWidget(self._btn_clr_dims)
-            self._ribbon_dim_color_slot.addStretch(1)
-        else:
-            # Restore shared Export combos into Compact Primary Toolbar
-            self.cmb_export_mode.setFixedWidth(150)
-            self.cmb_export_mode.setFixedHeight(28)
-            self.cmb_dpi.setFixedWidth(96)
-            self.cmb_dpi.setFixedHeight(28)
-            self.cmb_blend.setFixedWidth(104)
-            self.cmb_blend.setFixedHeight(28)
-            self._compact_export_combo_lay.addWidget(self.cmb_export_mode)
-            self._compact_export_combo_lay.addWidget(self.cmb_dpi)
-            self._compact_export_combo_lay.addWidget(self.cmb_blend)
+                # Move shared Dim Style controls into Full Ribbon Measure & Scale Col 3 & Col 4
+                self.cmb_dim_scale.setFixedWidth(96)
+                self.cmb_dim_tick.setFixedWidth(96)
+                self.cmb_dim_unit.setFixedWidth(96)
+                self._ribbon_dim_scale_slot.addWidget(self.cmb_dim_scale)
+                self._ribbon_dim_tick_slot.addWidget(self.cmb_dim_tick)
+                self._ribbon_dim_unit_slot.addWidget(self.cmb_dim_unit)
 
-            # Restore shared Dim Style controls into Compact CAD Toolbar
-            self.cmb_dim_scale.setFixedWidth(96)
-            self.cmb_dim_unit.setFixedWidth(68)
-            self.cmb_dim_tick.setFixedWidth(96)
-            for w in (
-                self.cmb_dim_scale,
-                self.cmb_dim_unit,
-                self.cmb_dim_tick,
-                self._dim_fs_ico,
-                self.spn_dim_fs,
-                self._dim_lw_ico,
-                self.spn_dim_lw,
-                self.btn_dim_color,
-                self._btn_clr_dims,
-            ):
-                self._compact_dim_lay.addWidget(w)
+                self._ribbon_dim_fs_slot.addWidget(self._dim_fs_ico)
+                self._ribbon_dim_fs_slot.addWidget(self.spn_dim_fs)
+                self._ribbon_dim_lw_slot.addWidget(self._dim_lw_ico)
+                self._ribbon_dim_lw_slot.addWidget(self.spn_dim_lw)
+                self._ribbon_dim_color_slot.addWidget(self.btn_dim_color)
+                self._ribbon_dim_color_slot.addWidget(self._btn_clr_dims)
+                self._ribbon_dim_color_slot.addStretch(1)
 
-        self._tb_primary.setVisible(not is_ribbon)
-        self._tb_cad.setVisible(not is_ribbon)
-        self._full_ribbon_scroll.setVisible(is_ribbon)
+                # Pre-size ribbon height before showing to avoid a secondary 106px -> 117px bounce
+                strip_w = self._full_ribbon_strip.sizeHint().width()
+                win_w = max(1, self.width())
+                self._full_ribbon_scroll.setFixedHeight(117 if strip_w > win_w else 106)
+            else:
+                # Restore shared Export combos into Compact Primary Toolbar
+                self.cmb_export_mode.setFixedWidth(150)
+                self.cmb_export_mode.setFixedHeight(28)
+                self.cmb_dpi.setFixedWidth(96)
+                self.cmb_dpi.setFixedHeight(28)
+                self.cmb_blend.setFixedWidth(104)
+                self.cmb_blend.setFixedHeight(28)
+                self._compact_export_combo_lay.addWidget(self.cmb_export_mode)
+                self._compact_export_combo_lay.addWidget(self.cmb_dpi)
+                self._compact_export_combo_lay.addWidget(self.cmb_blend)
 
-        self.act_mode_ribbon.setChecked(is_ribbon)
-        self.act_mode_compact.setChecked(not is_ribbon)
-        self.btn_ribbon_toggle.setText("Minimize to Panel Buttons ▴" if is_ribbon else "Show Full Ribbon ▾")
+                # Restore shared Dim Style controls into Compact CAD Toolbar
+                self.cmb_dim_scale.setFixedWidth(96)
+                self.cmb_dim_unit.setFixedWidth(68)
+                self.cmb_dim_tick.setFixedWidth(96)
+                for w in (
+                    self.cmb_dim_scale,
+                    self.cmb_dim_unit,
+                    self.cmb_dim_tick,
+                    self._dim_fs_ico,
+                    self.spn_dim_fs,
+                    self._dim_lw_ico,
+                    self.spn_dim_lw,
+                    self.btn_dim_color,
+                    self._btn_clr_dims,
+                ):
+                    self._compact_dim_lay.addWidget(w)
+
+            self._tb_primary.setVisible(not is_ribbon)
+            self._tb_cad.setVisible(not is_ribbon)
+            self._full_ribbon_scroll.setVisible(is_ribbon)
+
+            self.act_mode_ribbon.setChecked(is_ribbon)
+            self.act_mode_compact.setChecked(not is_ribbon)
+            self.btn_ribbon_toggle.setText("Minimize to Panel Buttons ▴" if is_ribbon else "Show Full Ribbon ▾")
+
+            # Compute final geometry while painting is frozen so Qt renders 1 single atomic frame
+            if self._full_ribbon_strip.layout() is not None:
+                self._full_ribbon_strip.layout().activate()
+            self._central_lay.activate()
+            if self.layout() is not None:
+                self.layout().activate()
+        finally:
+            self.canvas.setUpdatesEnabled(True)
+            self.setUpdatesEnabled(True)
+            self.update()
 
         if persist:
             self._ui_settings.setValue("ui/toolbar_mode", mode)
