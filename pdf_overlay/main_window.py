@@ -572,9 +572,9 @@ class CalibrateScaleDialog(QDialog):
         self.spn_real_mm.setStyleSheet("font-family: Consolas, monospace; font-size: 13px; font-weight: 600;")
         input_row.addWidget(self.spn_real_mm, 1)
 
-        self.cmb_unit = QComboBox()
+        self.cmb_unit = FluentComboBox()
         self.cmb_unit.addItems(["mm", "m"])
-        self.cmb_unit.setFixedWidth(64)
+        self.cmb_unit.setFixedWidth(68)
         self.cmb_unit.currentTextChanged.connect(self._on_unit_changed)
         input_row.addWidget(self.cmb_unit)
         layout.addLayout(input_row)
@@ -1615,7 +1615,7 @@ class MainWindow(QMainWindow):
         self.cmb_export_mode = FluentComboBox()
         self.cmb_export_mode.addItem("Vector + Layers", "vector_ocg")
         self.cmb_export_mode.addItem("Raster (Light)", "raster_ocg")
-        self.cmb_export_mode.setFixedWidth(142)
+        self.cmb_export_mode.setFixedWidth(150)
         self.cmb_export_mode.setFixedHeight(28)
         self.cmb_export_mode.setToolTip(
             self._cad_tip(
@@ -1631,7 +1631,7 @@ class MainWindow(QMainWindow):
         for d in (200, 300, 350, 400, 450):
             self.cmb_dpi.addItem(f"{d} DPI", d)
         self.cmb_dpi.setCurrentIndex(1)
-        self.cmb_dpi.setFixedWidth(84)
+        self.cmb_dpi.setFixedWidth(96)
         self.cmb_dpi.setFixedHeight(28)
         self.cmb_dpi.setToolTip(self._cad_tip("Raster Render DPI", "", "Resolution used when exporting Raster (Light) mode."))
         tb.addWidget(self.cmb_dpi)
@@ -1639,7 +1639,7 @@ class MainWindow(QMainWindow):
         self.cmb_blend = FluentComboBox()
         self.cmb_blend.addItem("Multiply", "multiply")
         self.cmb_blend.addItem("Darken", "darken")
-        self.cmb_blend.setFixedWidth(96)
+        self.cmb_blend.setFixedWidth(104)
         self.cmb_blend.setFixedHeight(28)
         self.cmb_blend.setToolTip(self._cad_tip("Overlay Blend Mode", "", "How overlapping PDF layer inks composite on screen & export."))
         self.cmb_blend.currentIndexChanged.connect(self._on_blend_changed)
@@ -1928,7 +1928,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_dim_scale = FluentComboBox()
         self.cmb_dim_scale.setEditable(True)
-        self.cmb_dim_scale.setFixedWidth(88)
+        self.cmb_dim_scale.setFixedWidth(96)
         self.cmb_dim_scale.setFixedHeight(24)
         self.cmb_dim_scale.setToolTip(
             self._cad_tip("Dimension Scale", "", "Scale used for Distance, Perimeter & Area measurements (Auto follows REF scale).")
@@ -1941,7 +1941,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_dim_unit = FluentComboBox()
         self.cmb_dim_unit.addItems(["mm", "cm", "m"])
-        self.cmb_dim_unit.setFixedWidth(64)
+        self.cmb_dim_unit.setFixedWidth(68)
         self.cmb_dim_unit.setFixedHeight(24)
         self.cmb_dim_unit.setToolTip(self._cad_tip("Measurement Unit", "", "Display unit for dimensions (mm / cm / m)."))
         self.cmb_dim_unit.currentTextChanged.connect(self._on_dim_style_changed)
@@ -1949,7 +1949,7 @@ class MainWindow(QMainWindow):
         self.cmb_dim_tick = FluentComboBox()
         self.cmb_dim_tick.addItem("Tick /", "tick")
         self.cmb_dim_tick.addItem("Arrow ↔", "arrow")
-        self.cmb_dim_tick.setFixedWidth(88)
+        self.cmb_dim_tick.setFixedWidth(96)
         self.cmb_dim_tick.setFixedHeight(24)
         self.cmb_dim_tick.setToolTip(self._cad_tip("Dimension Endpoint Style", "", "Switch between architectural 45° tick and CAD arrow."))
         self.cmb_dim_tick.currentIndexChanged.connect(self._on_dim_style_changed)
@@ -1964,7 +1964,7 @@ class MainWindow(QMainWindow):
         self.spn_dim_fs.setSingleStep(0.5)
         self.spn_dim_fs.setValue(4.0)
         self.spn_dim_fs.setSuffix("pt")
-        self.spn_dim_fs.setFixedWidth(66)
+        self.spn_dim_fs.setFixedWidth(76)
         self.spn_dim_fs.setFixedHeight(24)
         self.spn_dim_fs.setToolTip(self._cad_tip("Dimension Text Size", "", "Measurement text size (1.0 pt – 36.0 pt)."))
         self.spn_dim_fs.valueChanged.connect(self._on_dim_style_changed)
@@ -1979,7 +1979,7 @@ class MainWindow(QMainWindow):
         self.spn_dim_lw.setSingleStep(0.2)
         self.spn_dim_lw.setValue(0.5)
         self.spn_dim_lw.setSuffix("pt")
-        self.spn_dim_lw.setFixedWidth(64)
+        self.spn_dim_lw.setFixedWidth(76)
         self.spn_dim_lw.setFixedHeight(24)
         self.spn_dim_lw.setToolTip(self._cad_tip("Dimension Line Weight", "", "Measurement line weight (0.2 pt – 5.0 pt)."))
         self.spn_dim_lw.valueChanged.connect(self._on_dim_style_changed)
@@ -2296,7 +2296,7 @@ class MainWindow(QMainWindow):
             QComboBox {{
                 combobox-popup: 0;
                 height: 26px;
-                padding: 0 24px 0 8px;
+                padding: 0 4px 0 8px;
                 border: 1px solid #cbd5e1;
                 border-radius: 5px;
                 background: #ffffff;
@@ -2321,7 +2321,7 @@ class MainWindow(QMainWindow):
             QComboBox::drop-down {{
                 subcontrol-origin: padding;
                 subcontrol-position: center right;
-                width: 22px;
+                width: 20px;
                 border: none;
                 background: transparent;
             }}
@@ -2338,6 +2338,58 @@ class MainWindow(QMainWindow):
                 border: 1px solid #cbd5e1;
                 border-radius: 6px;
                 outline: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 3px 1px 3px 0px;
+                border: none;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #cbd5e1;
+                min-height: 28px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: #94a3b8;
+            }}
+            QScrollBar::handle:vertical:pressed {{
+                background: #64748b;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+                width: 0px;
+                border: none;
+                background: none;
+            }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: transparent;
+            }}
+            QScrollBar:horizontal {{
+                background: transparent;
+                height: 8px;
+                margin: 0px 3px 1px 3px;
+                border: none;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: #cbd5e1;
+                min-width: 28px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background: #94a3b8;
+            }}
+            QScrollBar::handle:horizontal:pressed {{
+                background: #64748b;
+            }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+                height: 0px;
+                width: 0px;
+                border: none;
+                background: none;
+            }}
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+                background: transparent;
             }}
             QSpinBox, QDoubleSpinBox {{
                 height: 24px;

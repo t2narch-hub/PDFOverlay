@@ -219,7 +219,7 @@ class LayerCardWidget(QFrame):
 
         self.cmb_scale = FluentComboBox()
         self.cmb_scale.setEditable(True)
-        self.cmb_scale.setFixedWidth(84)
+        self.cmb_scale.setFixedWidth(92)
         self.cmb_scale.setToolTip(
             "Drawing scale of this PDF (e.g. 1:50, 1:100, 1:200).\n"
             "Automatically normalizes this layer to match the Reference layer's scale."

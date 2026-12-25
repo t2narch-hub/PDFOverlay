@@ -104,6 +104,32 @@ QListView::item:selected {
     color: #1d4ed8;
     font-weight: 600;
 }
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 3px 1px 3px 0px;
+    border: none;
+}
+QScrollBar::handle:vertical {
+    background: #cbd5e1;
+    min-height: 28px;
+    border-radius: 3px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #94a3b8;
+}
+QScrollBar::handle:vertical:pressed {
+    background: #64748b;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    width: 0px;
+    border: none;
+    background: none;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
 """
 
 
@@ -210,9 +236,10 @@ class FluentComboBox(QComboBox):
         _apply_win11_rounded_corners(popup)
         super().showPopup()
         _apply_win11_rounded_corners(popup)
-        min_w = max(self.width(), self.view().sizeHintForColumn(0) + 42, 120)
+        min_w = max(self.width(), self.view().sizeHintForColumn(0) + 46, 124)
         vis_rows = min(self.count(), self.maxVisibleItems(), 10)
-        target_h = vis_rows * (FluentItemDelegate.ROW_HEIGHT + 2) + 12
+        # QListView setSpacing(2) adds 2px top + 2px bottom per row -> ROW_HEIGHT + 4 per row
+        target_h = vis_rows * (FluentItemDelegate.ROW_HEIGHT + 4) + 14
         popup.setFixedSize(min_w, target_h)
         below = self.mapToGlobal(QPoint(0, self.height() + 3))
         popup.move(below)
