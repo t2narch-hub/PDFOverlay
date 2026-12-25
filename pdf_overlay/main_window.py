@@ -1671,46 +1671,6 @@ class MainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        self.btn_export = QPushButton("Export PDF")
-        self.btn_export.setObjectName("SuccessBtn")
-        self.btn_export.setIcon(make_cad_icon("export_pdf", color_idle="#ffffff", size=19))
-        self.btn_export.setIconSize(QSize(19, 19))
-        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_export.setToolTip(self._cad_tip("Export Layered PDF", "Ctrl+E", "Export aligned overlay into a multi-layer OCG PDF."))
-        self.btn_export.clicked.connect(self.export_pdf_dialog)
-        tb.addWidget(self.btn_export)
-
-        self.btn_export_dxf = QPushButton("Export DXF")
-        self.btn_export_dxf.setObjectName("DxfBtn")
-        self.btn_export_dxf.setIcon(make_cad_icon("export_dxf", color_idle="#ffffff", size=19))
-        self.btn_export_dxf.setIconSize(QSize(19, 19))
-        self.btn_export_dxf.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_export_dxf.setToolTip(
-            self._cad_tip(
-                "Export AutoCAD DXF (1:1 Blocks)",
-                "Ctrl+Shift+D",
-                "Export 1:1 AutoCAD R2018 .DXF where each PDF layer becomes 1 named Block preserving its override color & XCLIP.",
-            )
-        )
-        self.btn_export_dxf.clicked.connect(self.export_dxf_dialog)
-        tb.addWidget(self.btn_export_dxf)
-
-        self.btn_batch_overlay = QPushButton("Batch")
-        self.btn_batch_overlay.setObjectName("BatchBtn")
-        self.btn_batch_overlay.setIcon(make_cad_icon("batch", color_idle="#ffffff", size=19))
-        self.btn_batch_overlay.setIconSize(QSize(19, 19))
-        self.btn_batch_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_batch_overlay.setToolTip(
-            self._cad_tip("Batch Overlay (1,000+ Pairs)", "Ctrl+Shift+B", "Overlay hundreds or thousands of drawing pairs automatically in the background.")
-        )
-        self.btn_batch_overlay.clicked.connect(self.open_batch_overlay_dialog)
-        tb.addWidget(self.btn_batch_overlay)
-
-        # Push OSNAP cluster to right edge cleanly
-        spacer_r1 = QWidget()
-        spacer_r1.setSizePolicy(spacer_r1.sizePolicy().Policy.Expanding, spacer_r1.sizePolicy().Policy.Preferred)
-        tb.addWidget(spacer_r1)
-
         self.chk_osnap = self._make_toggle_pill(
             "OSNAP",
             True,
@@ -1759,6 +1719,43 @@ class MainWindow(QMainWindow):
                 self.chk_osnap, self.chk_snap_int, self.chk_snap_end, self.chk_snap_mid, self.chk_snap_axis
             )
         )
+
+        tb.addSeparator()
+
+        self.btn_export = QPushButton("Export PDF")
+        self.btn_export.setObjectName("SuccessBtn")
+        self.btn_export.setIcon(make_cad_icon("export_pdf", color_idle="#ffffff", size=19))
+        self.btn_export.setIconSize(QSize(19, 19))
+        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export.setToolTip(self._cad_tip("Export Layered PDF", "Ctrl+E", "Export aligned overlay into a multi-layer OCG PDF."))
+        self.btn_export.clicked.connect(self.export_pdf_dialog)
+        tb.addWidget(self.btn_export)
+
+        self.btn_export_dxf = QPushButton("Export DXF")
+        self.btn_export_dxf.setObjectName("DxfBtn")
+        self.btn_export_dxf.setIcon(make_cad_icon("export_dxf", color_idle="#ffffff", size=19))
+        self.btn_export_dxf.setIconSize(QSize(19, 19))
+        self.btn_export_dxf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_dxf.setToolTip(
+            self._cad_tip(
+                "Export AutoCAD DXF (1:1 Blocks)",
+                "Ctrl+Shift+D",
+                "Export 1:1 AutoCAD R2018 .DXF where each PDF layer becomes 1 named Block preserving its override color & XCLIP.",
+            )
+        )
+        self.btn_export_dxf.clicked.connect(self.export_dxf_dialog)
+        tb.addWidget(self.btn_export_dxf)
+
+        self.btn_batch_overlay = QPushButton("Batch")
+        self.btn_batch_overlay.setObjectName("BatchBtn")
+        self.btn_batch_overlay.setIcon(make_cad_icon("batch", color_idle="#ffffff", size=19))
+        self.btn_batch_overlay.setIconSize(QSize(19, 19))
+        self.btn_batch_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_batch_overlay.setToolTip(
+            self._cad_tip("Batch Overlay (1,000+ Pairs)", "Ctrl+Shift+B", "Overlay hundreds or thousands of drawing pairs automatically in the background.")
+        )
+        self.btn_batch_overlay.clicked.connect(self.open_batch_overlay_dialog)
+        tb.addWidget(self.btn_batch_overlay)
 
     def _build_cad_toolbar(self) -> None:
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
@@ -1922,10 +1919,7 @@ class MainWindow(QMainWindow):
         )
         tb.addWidget(self._make_tool_tray(btn_scale_2pt, self.btn_auto_grid))
 
-        # Push compact Dim Style tray to right edge cleanly
-        spacer_r2 = QWidget()
-        spacer_r2.setSizePolicy(spacer_r2.sizePolicy().Policy.Expanding, spacer_r2.sizePolicy().Policy.Preferred)
-        tb.addWidget(spacer_r2)
+        tb.addSeparator()
 
         self.cmb_dim_scale = FluentComboBox()
         self.cmb_dim_scale.setEditable(True)
