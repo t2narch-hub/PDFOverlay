@@ -484,3 +484,60 @@ def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
         win.close()
         app.processEvents()
 
+
+def test_full_ribbon_and_compact_toolbar_mode_switch_no_clipping() -> None:
+    """Verify toggling between Show Full Ribbon and Minimize to Panel Buttons keeps all 7 sections
+    on a single top row with zero text clipping and full bidirectional widget sync."""
+    from PySide6.QtWidgets import QFrame
+
+    app = _get_app()
+    win = MainWindow()
+    try:
+        win.resize(1460, 900)
+        win.show()
+        app.processEvents()
+
+        # 1. Switch to Show Full Ribbon (without mutating persistent user QSettings)
+        win.set_toolbar_mode("ribbon", persist=False)
+        app.processEvents()
+        app.processEvents()
+
+        assert win._full_ribbon_scroll.isVisible()
+        assert not win._tb_primary.isVisible()
+        assert not win._tb_cad.isVisible()
+        assert win.act_mode_ribbon.isChecked()
+        assert not win.act_mode_compact.isChecked()
+
+        # All 7 Ribbon sections must sit on ONE single horizontal top row (identical y)
+        sections = [
+            f for f in win._full_ribbon_scroll.findChildren(QFrame)
+            if f.objectName() in ("RibbonSection", "RibbonSectionLast")
+        ]
+        assert len(sections) == 7, f"Expected 7 Ribbon sections, got {len(sections)}"
+        y_coords = {s.pos().y() for s in sections}
+        assert len(y_coords) == 1, f"Ribbon sections wrapped onto multiple rows: y={y_coords}"
+
+        # Audit zero text clipping in Full Ribbon mode
+        errs_ribbon = _audit_widget_tree(win, "MainWindow (Show Full Ribbon)")
+        assert not errs_ribbon, "UI clipping in Show Full Ribbon mode:\n  - " + "\n  - ".join(errs_ribbon)
+
+        # 2. Switch back to Minimize to Panel Buttons
+        win.set_toolbar_mode("compact", persist=False)
+        app.processEvents()
+        app.processEvents()
+
+        assert not win._full_ribbon_scroll.isVisible()
+        assert win._tb_primary.isVisible()
+        assert win._tb_cad.isVisible()
+        assert win.act_mode_compact.isChecked()
+        assert not win.act_mode_ribbon.isChecked()
+
+        errs_compact = _audit_widget_tree(win, "MainWindow (Minimize to Panel Buttons)")
+        assert not errs_compact, "UI clipping in Compact mode:\n  - " + "\n  - ".join(errs_compact)
+    finally:
+        for t in win._tabs:
+            t.is_modified = False
+        win.close()
+        app.processEvents()
+
+

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QFontComboBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -32,6 +33,8 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -906,11 +909,15 @@ class MainWindow(QMainWindow):
         self.updater.up_to_date.connect(self._on_up_to_date)
         self.updater.check_failed.connect(self._on_update_check_failed)
 
+        self._toolbar_mode: str = "compact"
         self._build_ui()
         self._build_menus()
         self._build_primary_toolbar()
         self._build_cad_toolbar()
+        self._build_full_ribbon()
         self._apply_global_style()
+        saved_tb_mode = str(self._ui_settings.value("ui/toolbar_mode", "compact", type=str) or "compact")
+        self.set_toolbar_mode(saved_tb_mode, persist=False)
 
         # Start with 1 clean workspace tab
         self.create_new_tab(switch_to=True)
@@ -1014,11 +1021,11 @@ class MainWindow(QMainWindow):
         self.main_splitter.setSizes([400, 1060])
 
         central = QWidget()
-        central_lay = QVBoxLayout(central)
-        central_lay.setContentsMargins(0, 0, 0, 0)
-        central_lay.setSpacing(0)
-        central_lay.addWidget(self.tab_strip, 0)
-        central_lay.addWidget(self.main_splitter, 1)
+        self._central_lay = QVBoxLayout(central)
+        self._central_lay.setContentsMargins(0, 0, 0, 0)
+        self._central_lay.setSpacing(0)
+        self._central_lay.addWidget(self.tab_strip, 0)
+        self._central_lay.addWidget(self.main_splitter, 1)
         self.setCentralWidget(central)
 
         self.status_bar = QStatusBar()
@@ -1478,6 +1485,23 @@ class MainWindow(QMainWindow):
         m_view.addAction(act_100)
 
         m_view.addSeparator()
+        tb_mode_group = QActionGroup(self)
+        tb_mode_group.setExclusive(True)
+
+        self.act_mode_ribbon = QAction("Show Full Ribbon (Hiển thị đầy đủ)", self)
+        self.act_mode_ribbon.setCheckable(True)
+        self.act_mode_ribbon.triggered.connect(lambda _c=False: self.set_toolbar_mode("ribbon"))
+        tb_mode_group.addAction(self.act_mode_ribbon)
+        m_view.addAction(self.act_mode_ribbon)
+
+        self.act_mode_compact = QAction("Minimize to Panel Buttons (Thu gọn thành nút nhóm lệnh)", self)
+        self.act_mode_compact.setCheckable(True)
+        self.act_mode_compact.setChecked(True)
+        self.act_mode_compact.triggered.connect(lambda _c=False: self.set_toolbar_mode("compact"))
+        tb_mode_group.addAction(self.act_mode_compact)
+        m_view.addAction(self.act_mode_compact)
+
+        m_view.addSeparator()
         prev_group = QActionGroup(self)
         prev_group.setExclusive(True)
         for dpi_val in (150, 200, 300):
@@ -1512,6 +1536,25 @@ class MainWindow(QMainWindow):
         act_about = QAction("About PDF Overlay Tool...", self)
         act_about.triggered.connect(self.show_about_dialog)
         m_help.addAction(act_about)
+
+        # Quick 1-click Ribbon / Compact switcher on right side of MenuBar
+        self.btn_ribbon_toggle = QToolButton(self)
+        self.btn_ribbon_toggle.setObjectName("RibbonModeToggleBtn")
+        self.btn_ribbon_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ribbon_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.btn_ribbon_toggle.setFixedHeight(22)
+        self.btn_ribbon_toggle.setText("Show Full Ribbon ▾")
+        self.btn_ribbon_toggle.setToolTip(
+            self._cad_tip(
+                "Switch Toolbar Layout",
+                "",
+                "Toggle between Show Full Ribbon (3-row labeled panels) and Minimize to Panel Buttons (compact icon bar).",
+            )
+        )
+        self.btn_ribbon_toggle.clicked.connect(
+            lambda: self.set_toolbar_mode("compact" if self._toolbar_mode == "ribbon" else "ribbon")
+        )
+        mb.setCornerWidget(self.btn_ribbon_toggle, Qt.Corner.TopRightCorner)
 
     @staticmethod
     def _cad_tip(title: str, shortcut: str, desc: str) -> str:
@@ -1583,6 +1626,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setFloatable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self._tb_primary = tb
 
         btn_add = QPushButton("Add PDFs")
         btn_add.setObjectName("PrimaryBtn")
@@ -1626,7 +1670,6 @@ class MainWindow(QMainWindow):
             )
         )
         self.cmb_export_mode.currentIndexChanged.connect(self._on_export_mode_changed)
-        tb.addWidget(self.cmb_export_mode)
 
         self.cmb_dpi = FluentComboBox()
         for d in (200, 300, 350, 400, 450):
@@ -1635,7 +1678,6 @@ class MainWindow(QMainWindow):
         self.cmb_dpi.setFixedWidth(96)
         self.cmb_dpi.setFixedHeight(28)
         self.cmb_dpi.setToolTip(self._cad_tip("Raster Render DPI", "", "Resolution used when exporting Raster (Light) mode."))
-        tb.addWidget(self.cmb_dpi)
 
         self.cmb_blend = FluentComboBox()
         self.cmb_blend.addItem("Multiply", "multiply")
@@ -1644,7 +1686,16 @@ class MainWindow(QMainWindow):
         self.cmb_blend.setFixedHeight(28)
         self.cmb_blend.setToolTip(self._cad_tip("Overlay Blend Mode", "", "How overlapping PDF layer inks composite on screen & export."))
         self.cmb_blend.currentIndexChanged.connect(self._on_blend_changed)
-        tb.addWidget(self.cmb_blend)
+
+        export_combo_host = QWidget()
+        export_combo_host.setStyleSheet("background: transparent;")
+        self._compact_export_combo_lay = QHBoxLayout(export_combo_host)
+        self._compact_export_combo_lay.setContentsMargins(0, 0, 0, 0)
+        self._compact_export_combo_lay.setSpacing(4)
+        self._compact_export_combo_lay.addWidget(self.cmb_export_mode)
+        self._compact_export_combo_lay.addWidget(self.cmb_dpi)
+        self._compact_export_combo_lay.addWidget(self.cmb_blend)
+        tb.addWidget(export_combo_host)
 
         self.chk_boost = self._make_icon_btn(
             "thin_lines",
@@ -1785,6 +1836,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setFloatable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self._tb_cad = tb
 
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusive(True)
@@ -2017,6 +2069,10 @@ class MainWindow(QMainWindow):
             icon_size=17,
         )
 
+        self._dim_fs_ico = lbl_fs_ico
+        self._dim_lw_ico = lbl_lw_ico
+        self._btn_clr_dims = btn_clr_dims
+
         dim_tray = QFrame()
         dim_tray.setObjectName("ToolTray")
         dim_lay = QHBoxLayout(dim_tray)
@@ -2026,15 +2082,439 @@ class MainWindow(QMainWindow):
             self.cmb_dim_scale,
             self.cmb_dim_unit,
             self.cmb_dim_tick,
-            lbl_fs_ico,
+            self._dim_fs_ico,
             self.spn_dim_fs,
-            lbl_lw_ico,
+            self._dim_lw_ico,
             self.spn_dim_lw,
             self.btn_dim_color,
-            btn_clr_dims,
+            self._btn_clr_dims,
         ):
             dim_lay.addWidget(w)
+        self._compact_dim_lay = dim_lay
         tb.addWidget(dim_tray)
+
+    def _build_full_ribbon(self) -> None:
+        """Build the optional Single-Row Unified CAD Ribbon (7 strict 3-row groups separated by 1px vertical lines)."""
+        scroll = QScrollArea(self)
+        scroll.setObjectName("FullRibbonScroll")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFixedHeight(106)
+
+        strip = QFrame()
+        strip.setObjectName("FullRibbonStrip")
+        strip_lay = QHBoxLayout(strip)
+        strip_lay.setContentsMargins(0, 0, 0, 0)
+        strip_lay.setSpacing(0)
+
+        def _make_section(title: str, stretch_tail: bool = False) -> Tuple[QFrame, QHBoxLayout]:
+            sec = QFrame()
+            sec.setObjectName("RibbonSectionLast" if stretch_tail else "RibbonSection")
+            sec_lay = QVBoxLayout(sec)
+            sec_lay.setContentsMargins(0, 0, 0, 0)
+            sec_lay.setSpacing(0)
+
+            body = QWidget()
+            body.setStyleSheet("background: transparent;")
+            body.setFixedHeight(85)
+            body_lay = QHBoxLayout(body)
+            body_lay.setContentsMargins(5, 4, 5, 4)
+            body_lay.setSpacing(3)
+            sec_lay.addWidget(body, 0)
+
+            footer = QLabel(title)
+            footer.setObjectName("RibbonFooter")
+            footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            footer.setFixedHeight(20)
+            sec_lay.addWidget(footer, 0)
+
+            strip_lay.addWidget(sec, 1 if stretch_tail else 0)
+            return sec, body_lay
+
+        def _make_3row_grid() -> Tuple[QWidget, QGridLayout]:
+            host = QWidget()
+            host.setStyleSheet("background: transparent;")
+            g = QGridLayout(host)
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setHorizontalSpacing(3)
+            g.setVerticalSpacing(2)
+            for r in range(3):
+                g.setRowMinimumHeight(r, 24)
+            return host, g
+
+        def _hero_btn(
+            icon_name: str,
+            label: str,
+            tip: str,
+            slot=None,
+            *,
+            obj_name: str = "RibbonHeroBtn",
+            icon_color: str = "#334155",
+            active_color: str = "#1d4ed8",
+            checkable: bool = False,
+            checked: bool = False,
+            min_w: int = 52,
+        ) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName(obj_name)
+            btn.setText(label)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setIcon(make_cad_icon(icon_name, color_idle=icon_color, color_active=active_color, size=22))
+            btn.setIconSize(QSize(22, 22))
+            btn.setFixedHeight(76)
+            btn.setMinimumWidth(min_w)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.setCheckable(checkable)
+            if checkable:
+                btn.setChecked(checked)
+            if slot is not None:
+                if checkable:
+                    btn.toggled.connect(slot)
+                else:
+                    btn.clicked.connect(slot)
+            return btn
+
+        def _cell_btn(
+            icon_name: str,
+            label: str,
+            tip: str,
+            slot=None,
+            *,
+            obj_name: str = "RibbonCellBtn",
+            icon_color: str = "#334155",
+            active_color: str = "#1d4ed8",
+            checkable: bool = False,
+            checked: bool = False,
+        ) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName(obj_name)
+            btn.setText(label)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setIcon(make_cad_icon(icon_name, color_idle=icon_color, color_active=active_color, size=15))
+            btn.setIconSize(QSize(15, 15))
+            btn.setFixedHeight(24)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.setCheckable(checkable)
+            if checkable:
+                btn.setChecked(checked)
+            if slot is not None:
+                if checkable:
+                    btn.toggled.connect(slot)
+                else:
+                    btn.clicked.connect(slot)
+            return btn
+
+        def _bind_tool_action(btn: QToolButton, key: str) -> QToolButton:
+            act = self._tool_actions[key]
+            btn.setCheckable(True)
+            btn.setChecked(act.isChecked())
+            btn.setToolTip(act.toolTip())
+            btn.clicked.connect(act.trigger)
+            act.toggled.connect(btn.setChecked)
+            return btn
+
+        def _sync_pair(compact_btn: QToolButton, ribbon_btn: QToolButton, *, by_click: bool = False) -> None:
+            ribbon_btn.setCheckable(True)
+            ribbon_btn.setChecked(compact_btn.isChecked())
+            if by_click:
+                ribbon_btn.clicked.connect(compact_btn.click)
+                compact_btn.toggled.connect(ribbon_btn.setChecked)
+            else:
+                def _c_to_r(val: bool) -> None:
+                    if ribbon_btn.isChecked() != val:
+                        ribbon_btn.blockSignals(True)
+                        ribbon_btn.setChecked(val)
+                        ribbon_btn.blockSignals(False)
+
+                def _r_to_c(val: bool) -> None:
+                    if compact_btn.isChecked() != val:
+                        compact_btn.setChecked(val)
+
+                compact_btn.toggled.connect(_c_to_r)
+                ribbon_btn.toggled.connect(_r_to_c)
+
+        # --- 1. PROJECT (Hero Add PDF + 1 col x 3 rows) ---
+        _, b_proj = _make_section("Project")
+        b_proj.addWidget(
+            _hero_btn(
+                "add",
+                "Add PDF",
+                self._cad_tip("Add PDF Drawings", "Ctrl+O", "Add one or more architectural PDF files to the current tab."),
+                self.add_pdfs_dialog,
+                obj_name="RibbonHeroPrimary",
+                icon_color="#ffffff",
+                active_color="#ffffff",
+                min_w=58,
+            )
+        )
+        proj_host, proj_g = _make_3row_grid()
+        proj_g.addWidget(
+            _cell_btn("open", "Open", self._cad_tip("Open Overlay Project", "Ctrl+Shift+O", "Open saved Overlay Project(s) (.pdfovl) in tabs."), self.open_project_dialog),
+            0, 0,
+        )
+        proj_g.addWidget(
+            _cell_btn("save", "Save", self._cad_tip("Save Overlay Project", "Ctrl+S", "Save current layers, alignment, XCLIP & measurements (.pdfovl)."), lambda: self.save_project(force_dialog=False)),
+            1, 0,
+        )
+        proj_g.addWidget(
+            _cell_btn("trash", "Clear", self._cad_tip("Clear Current Tab", "", "Remove all PDF layers, measurements, and text notes in the current tab."), self.clear_all, obj_name="RibbonCellBtnDanger", icon_color="#dc2626", active_color="#b91c1c"),
+            2, 0,
+        )
+        b_proj.addWidget(proj_host)
+
+        # --- 2. VIEW (1 col x 3 rows) ---
+        _, b_view = _make_section("View")
+        view_host, view_g = _make_3row_grid()
+        view_g.addWidget(
+            _cell_btn("zoom_fit", "Fit View", self._cad_tip("Zoom Fit Sheet", "F", "Fit the Reference drawing sheet cleanly into the viewport."), self.canvas.fit_to_sheet),
+            0, 0,
+        )
+        view_g.addWidget(
+            _cell_btn("zoom_fit", "Zoom 100%", self._cad_tip("Zoom 100%", "Ctrl+1", "Reset canvas zoom to exact 100%."), self.canvas.reset_zoom_100),
+            1, 0,
+        )
+        r_thin = _cell_btn("thin_lines", "Thin Lines", self.chk_boost.toolTip(), checkable=True, checked=self.chk_boost.isChecked())
+        _sync_pair(self.chk_boost, r_thin)
+        view_g.addWidget(r_thin, 2, 0)
+        b_view.addWidget(view_host)
+
+        # --- 3. ALIGN (2 cols x 3 rows) ---
+        _, b_align = _make_section("Align")
+        align_host, align_g = _make_3row_grid()
+        align_g.addWidget(_bind_tool_action(_cell_btn("select", "Select", ""), "pan"), 0, 0)
+        align_g.addWidget(_bind_tool_action(_cell_btn("move", "Move", ""), "drag_layer"), 1, 0)
+        align_g.addWidget(_bind_tool_action(_cell_btn("align_1pt", "1-Pt Align", ""), "align_1pt"), 2, 0)
+        align_g.addWidget(_bind_tool_action(_cell_btn("align_axis_x", "Axis X", ""), "align_axis_x"), 0, 1)
+        align_g.addWidget(_bind_tool_action(_cell_btn("align_axis_y", "Axis Y", ""), "align_axis_y"), 1, 1)
+        align_g.addWidget(_bind_tool_action(_cell_btn("align_2pt", "2-Pt Align", ""), "align_2pt"), 2, 1)
+        b_align.addWidget(align_host)
+
+        # --- 4. TRANSFORM & CLIP (2 cols x 3 rows) ---
+        _, b_trans = _make_section("Transform & Clip")
+        trans_host, trans_g = _make_3row_grid()
+        trans_g.addWidget(
+            _cell_btn("rot_ccw", "Rot CCW", self._cad_tip("Rotate 90° Counter-Clockwise", "", "Rotate active layer 90° CCW around its visual center."), lambda: self.rotate_active_layer_90(-90.0)),
+            0, 0,
+        )
+        trans_g.addWidget(
+            _cell_btn("rot_cw", "Rot CW", self._cad_tip("Rotate 90° Clockwise", "", "Rotate active layer 90° CW around its visual center."), lambda: self.rotate_active_layer_90(90.0)),
+            1, 0,
+        )
+        r_fliph = _cell_btn("flip_h", "Flip H", self.btn_flip_h.toolTip())
+        _sync_pair(self.btn_flip_h, r_fliph, by_click=True)
+        trans_g.addWidget(r_fliph, 2, 0)
+
+        r_flipv = _cell_btn("flip_v", "Flip V", self.btn_flip_v.toolTip())
+        _sync_pair(self.btn_flip_v, r_flipv, by_click=True)
+        trans_g.addWidget(r_flipv, 0, 1)
+        trans_g.addWidget(
+            _bind_tool_action(_cell_btn("crop_rect", "Crop Rect", "", obj_name="RibbonCellBtnCyan", icon_color="#0e7490", active_color="#0369a1"), "crop_rect"),
+            1, 1,
+        )
+        trans_g.addWidget(
+            _bind_tool_action(_cell_btn("crop_poly", "Crop Poly", "", obj_name="RibbonCellBtnCyan", icon_color="#0e7490", active_color="#0369a1"), "crop_poly"),
+            2, 1,
+        )
+        b_trans.addWidget(trans_host)
+
+        # --- 5. MEASURE & SCALE (Hero Dim + 4 cols x 3 rows) ---
+        _, b_meas = _make_section("Measure & Scale")
+        b_meas.addWidget(
+            _bind_tool_action(
+                _hero_btn("dim_distance", "Dim", "", obj_name="RibbonHeroRed", icon_color="#dc2626", active_color="#b91c1c", min_w=46),
+                "dim_distance",
+            )
+        )
+        meas_host, meas_g = _make_3row_grid()
+        meas_g.addWidget(_bind_tool_action(_cell_btn("dim_perimeter", "Perim", "", obj_name="RibbonCellBtnRed", icon_color="#dc2626", active_color="#b91c1c"), "dim_perimeter"), 0, 0)
+        meas_g.addWidget(_bind_tool_action(_cell_btn("dim_area", "Area", "", obj_name="RibbonCellBtnRed", icon_color="#dc2626", active_color="#b91c1c"), "dim_area"), 1, 0)
+        meas_g.addWidget(_bind_tool_action(_cell_btn("text_note", "Text", "", obj_name="RibbonCellBtnRed", icon_color="#dc2626", active_color="#b91c1c"), "add_text"), 2, 0)
+
+        meas_g.addWidget(_bind_tool_action(_cell_btn("scale_2pt", "Scale 2-Pt", "", obj_name="RibbonCellBtnEmerald", icon_color="#047857", active_color="#047857"), "calibrate_scale"), 0, 1)
+        meas_g.addWidget(
+            _cell_btn("auto_grid", "Auto Grid", self.btn_auto_grid.toolTip(), self.run_auto_scale_by_grid, obj_name="RibbonCellBtnEmerald", icon_color="#047857", active_color="#047857"),
+            1, 1,
+        )
+        meas_g.addWidget(
+            _cell_btn("zoom_fit", "Fit to Ref", self._cad_tip("Scale-to-Fit All Checked Layers", "", "Scale and fit all checked layers cleanly onto the Reference sheet."), self.fit_all_checked_layers_to_ref, obj_name="RibbonCellBtnEmerald", icon_color="#047857", active_color="#047857"),
+            2, 1,
+        )
+
+        # Reparentable slots for shared Dim Style combos/spinboxes (Col 2 & Col 3)
+        self._ribbon_dim_scale_slot = QHBoxLayout()
+        self._ribbon_dim_scale_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_tick_slot = QHBoxLayout()
+        self._ribbon_dim_tick_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_unit_slot = QHBoxLayout()
+        self._ribbon_dim_unit_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_fs_slot = QHBoxLayout()
+        self._ribbon_dim_fs_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_fs_slot.setSpacing(3)
+        self._ribbon_dim_lw_slot = QHBoxLayout()
+        self._ribbon_dim_lw_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_lw_slot.setSpacing(3)
+        self._ribbon_dim_color_slot = QHBoxLayout()
+        self._ribbon_dim_color_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_dim_color_slot.setSpacing(4)
+
+        meas_g.addLayout(self._ribbon_dim_scale_slot, 0, 2)
+        meas_g.addLayout(self._ribbon_dim_tick_slot, 1, 2)
+        meas_g.addLayout(self._ribbon_dim_unit_slot, 2, 2)
+        meas_g.addLayout(self._ribbon_dim_fs_slot, 0, 3)
+        meas_g.addLayout(self._ribbon_dim_lw_slot, 1, 3)
+        meas_g.addLayout(self._ribbon_dim_color_slot, 2, 3)
+        b_meas.addWidget(meas_host)
+
+        # --- 6. OSNAP (Hero OSNAP + 2 cols x 3 rows) ---
+        _, b_snap = _make_section("OSNAP")
+        r_osnap = _hero_btn(
+            "osnap",
+            "OSNAP",
+            self.chk_osnap.toolTip(),
+            obj_name="RibbonHeroOsnap",
+            icon_color="#334155",
+            active_color="#1d4ed8",
+            checkable=True,
+            checked=self.chk_osnap.isChecked(),
+            min_w=52,
+        )
+        _sync_pair(self.chk_osnap, r_osnap)
+        b_snap.addWidget(r_osnap)
+
+        snap_host, snap_g = _make_3row_grid()
+        for (row, col, ico, lbl, compact_chk) in (
+            (0, 0, "snap_int", "INT", self.chk_snap_int),
+            (1, 0, "snap_end", "END", self.chk_snap_end),
+            (2, 0, "snap_mid", "MID", self.chk_snap_mid),
+            (0, 1, "snap_cen", "CEN", self.chk_snap_cen),
+            (1, 1, "snap_per", "PER", self.chk_snap_per),
+            (2, 1, "snap_axis", "AXIS", self.chk_snap_axis),
+        ):
+            rb = _cell_btn(ico, lbl, compact_chk.toolTip(), checkable=True, checked=compact_chk.isChecked())
+            _sync_pair(compact_chk, rb)
+            snap_g.addWidget(rb, row, col)
+        b_snap.addWidget(snap_host)
+
+        # --- 7. EXPORT (Hero Export PDF + 2 cols x 3 rows) ---
+        _, b_exp = _make_section("Export", stretch_tail=True)
+        b_exp.addWidget(
+            _hero_btn(
+                "export_pdf",
+                "Export PDF",
+                self.btn_export.toolTip(),
+                self.export_pdf_dialog,
+                obj_name="RibbonHeroSuccess",
+                icon_color="#ffffff",
+                active_color="#ffffff",
+                min_w=68,
+            )
+        )
+        exp_host, exp_g = _make_3row_grid()
+        exp_g.addWidget(
+            _cell_btn("export_dxf", "Export DXF", self.btn_export_dxf.toolTip(), self.export_dxf_dialog, icon_color="#b45309", active_color="#b45309"),
+            0, 0,
+        )
+        exp_g.addWidget(
+            _cell_btn("batch", "Batch", self.btn_batch_overlay.toolTip(), self.open_batch_overlay_dialog, icon_color="#6d28d9", active_color="#6d28d9"),
+            1, 0,
+        )
+        r_exp_dims = _cell_btn("export_dims", "Export Dims", self.chk_export_dims.toolTip(), checkable=True, checked=self.chk_export_dims.isChecked())
+        _sync_pair(self.chk_export_dims, r_exp_dims)
+        exp_g.addWidget(r_exp_dims, 2, 0)
+
+        self._ribbon_exp_mode_slot = QHBoxLayout()
+        self._ribbon_exp_mode_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_exp_dpi_slot = QHBoxLayout()
+        self._ribbon_exp_dpi_slot.setContentsMargins(0, 0, 0, 0)
+        self._ribbon_exp_blend_slot = QHBoxLayout()
+        self._ribbon_exp_blend_slot.setContentsMargins(0, 0, 0, 0)
+        exp_g.addLayout(self._ribbon_exp_mode_slot, 0, 1)
+        exp_g.addLayout(self._ribbon_exp_dpi_slot, 1, 1)
+        exp_g.addLayout(self._ribbon_exp_blend_slot, 2, 1)
+        b_exp.addWidget(exp_host)
+        b_exp.addStretch(1)
+
+        scroll.setWidget(strip)
+        scroll.setVisible(False)
+        self._full_ribbon_scroll = scroll
+        self._central_lay.insertWidget(0, scroll, 0)
+
+    def set_toolbar_mode(self, mode: str, *, persist: bool = True) -> None:
+        """Switch cleanly between 'ribbon' (Show Full Ribbon) and 'compact' (Minimize to Panel Buttons)."""
+        mode = "ribbon" if str(mode).lower() == "ribbon" else "compact"
+        self._toolbar_mode = mode
+        is_ribbon = mode == "ribbon"
+
+        if is_ribbon:
+            # Move shared Export combos into Full Ribbon Col 2 (uniform 150px x 24px)
+            for cb, slot in (
+                (self.cmb_export_mode, self._ribbon_exp_mode_slot),
+                (self.cmb_dpi, self._ribbon_exp_dpi_slot),
+                (self.cmb_blend, self._ribbon_exp_blend_slot),
+            ):
+                cb.setFixedWidth(150)
+                cb.setFixedHeight(24)
+                slot.addWidget(cb)
+
+            # Move shared Dim Style controls into Full Ribbon Measure & Scale Col 3 & Col 4
+            self.cmb_dim_scale.setFixedWidth(96)
+            self.cmb_dim_tick.setFixedWidth(96)
+            self.cmb_dim_unit.setFixedWidth(96)
+            self._ribbon_dim_scale_slot.addWidget(self.cmb_dim_scale)
+            self._ribbon_dim_tick_slot.addWidget(self.cmb_dim_tick)
+            self._ribbon_dim_unit_slot.addWidget(self.cmb_dim_unit)
+
+            self._ribbon_dim_fs_slot.addWidget(self._dim_fs_ico)
+            self._ribbon_dim_fs_slot.addWidget(self.spn_dim_fs)
+            self._ribbon_dim_lw_slot.addWidget(self._dim_lw_ico)
+            self._ribbon_dim_lw_slot.addWidget(self.spn_dim_lw)
+            self._ribbon_dim_color_slot.addWidget(self.btn_dim_color)
+            self._ribbon_dim_color_slot.addWidget(self._btn_clr_dims)
+            self._ribbon_dim_color_slot.addStretch(1)
+        else:
+            # Restore shared Export combos into Compact Primary Toolbar
+            self.cmb_export_mode.setFixedWidth(150)
+            self.cmb_export_mode.setFixedHeight(28)
+            self.cmb_dpi.setFixedWidth(96)
+            self.cmb_dpi.setFixedHeight(28)
+            self.cmb_blend.setFixedWidth(104)
+            self.cmb_blend.setFixedHeight(28)
+            self._compact_export_combo_lay.addWidget(self.cmb_export_mode)
+            self._compact_export_combo_lay.addWidget(self.cmb_dpi)
+            self._compact_export_combo_lay.addWidget(self.cmb_blend)
+
+            # Restore shared Dim Style controls into Compact CAD Toolbar
+            self.cmb_dim_scale.setFixedWidth(96)
+            self.cmb_dim_unit.setFixedWidth(68)
+            self.cmb_dim_tick.setFixedWidth(96)
+            for w in (
+                self.cmb_dim_scale,
+                self.cmb_dim_unit,
+                self.cmb_dim_tick,
+                self._dim_fs_ico,
+                self.spn_dim_fs,
+                self._dim_lw_ico,
+                self.spn_dim_lw,
+                self.btn_dim_color,
+                self._btn_clr_dims,
+            ):
+                self._compact_dim_lay.addWidget(w)
+
+        self._tb_primary.setVisible(not is_ribbon)
+        self._tb_cad.setVisible(not is_ribbon)
+        self._full_ribbon_scroll.setVisible(is_ribbon)
+
+        self.act_mode_ribbon.setChecked(is_ribbon)
+        self.act_mode_compact.setChecked(not is_ribbon)
+        self.btn_ribbon_toggle.setText("Minimize to Panel Buttons ▴" if is_ribbon else "Show Full Ribbon ▾")
+
+        if persist:
+            self._ui_settings.setValue("ui/toolbar_mode", mode)
 
     def _apply_global_style(self) -> None:
         down_icon = qss_url(os.path.join("assets", "chevron_down.png"))
@@ -2157,6 +2637,155 @@ class MainWindow(QMainWindow):
                 border-radius: 8px;
                 border: 4.5px solid #2563eb;
                 background: #ffffff;
+            }}
+            QScrollArea#FullRibbonScroll {{
+                background: #ffffff;
+                border: none;
+                border-bottom: 1px solid #cbd5e1;
+            }}
+            QFrame#FullRibbonStrip {{
+                background: #ffffff;
+                border: none;
+            }}
+            QFrame#RibbonSection {{
+                background: #ffffff;
+                border: none;
+                border-right: 1px solid #d5dbe3;
+            }}
+            QFrame#RibbonSectionLast {{
+                background: #ffffff;
+                border: none;
+            }}
+            QLabel#RibbonFooter {{
+                background: #f8fafc;
+                color: #64748b;
+                font-size: 11px;
+                font-weight: 500;
+                border-top: 1px solid #e2e8f0;
+                padding: 0 6px;
+            }}
+            QToolButton#RibbonModeToggleBtn {{
+                background: #eff6ff;
+                color: #1d4ed8;
+                border: 1px solid #bfdbfe;
+                border-radius: 4px;
+                padding: 0 9px;
+                margin: 2px 6px 2px 0px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonModeToggleBtn:hover {{
+                background: #dbeafe;
+                border-color: #60a5fa;
+            }}
+            QToolButton#RibbonHeroBtn, QToolButton#RibbonHeroOsnap, QToolButton#RibbonHeroRed {{
+                background: transparent;
+                color: #0f172a;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 4px 6px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QToolButton#RibbonHeroBtn:hover, QToolButton#RibbonHeroOsnap:hover {{
+                background: #eff6ff;
+                border-color: #bfdbfe;
+            }}
+            QToolButton#RibbonHeroOsnap:checked {{
+                background: #dbeafe;
+                color: #1d4ed8;
+                border-color: #3b82f6;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonHeroRed:hover {{
+                background: #fef2f2;
+                border-color: #fecaca;
+            }}
+            QToolButton#RibbonHeroRed:checked {{
+                background: #fee2e2;
+                color: #b91c1c;
+                border-color: #f87171;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonHeroPrimary {{
+                background: #2563eb;
+                color: #ffffff;
+                border: 1px solid #1d4ed8;
+                border-radius: 5px;
+                padding: 4px 6px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonHeroPrimary:hover {{
+                background: #1d4ed8;
+            }}
+            QToolButton#RibbonHeroSuccess {{
+                background: #059669;
+                color: #ffffff;
+                border: 1px solid #047857;
+                border-radius: 5px;
+                padding: 4px 6px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonHeroSuccess:hover {{
+                background: #047857;
+            }}
+            QToolButton#RibbonCellBtn, QToolButton#RibbonCellBtnCyan,
+            QToolButton#RibbonCellBtnRed, QToolButton#RibbonCellBtnEmerald,
+            QToolButton#RibbonCellBtnDanger {{
+                background: transparent;
+                color: #1e293b;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 0 6px;
+                font-size: 12px;
+                text-align: left;
+            }}
+            QToolButton#RibbonCellBtn:hover {{
+                background: #f1f5f9;
+                border-color: #cbd5e1;
+            }}
+            QToolButton#RibbonCellBtn:checked {{
+                background: #dbeafe;
+                color: #1d4ed8;
+                border-color: #60a5fa;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonCellBtnCyan:hover {{
+                background: #ecfeff;
+                border-color: #a5f3fc;
+            }}
+            QToolButton#RibbonCellBtnCyan:checked {{
+                background: #cffafe;
+                color: #0e7490;
+                border-color: #22d3ee;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonCellBtnRed:hover {{
+                background: #fef2f2;
+                border-color: #fecaca;
+            }}
+            QToolButton#RibbonCellBtnRed:checked {{
+                background: #fee2e2;
+                color: #b91c1c;
+                border-color: #f87171;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonCellBtnEmerald:hover {{
+                background: #ecfdf5;
+                border-color: #a7f3d0;
+            }}
+            QToolButton#RibbonCellBtnEmerald:checked {{
+                background: #d1fae5;
+                color: #047857;
+                border-color: #34d399;
+                font-weight: 600;
+            }}
+            QToolButton#RibbonCellBtnDanger:hover {{
+                background: #fee2e2;
+                color: #b91c1c;
+                border-color: #fca5a5;
             }}
             QStatusBar {{
                 background: #f8fafc;
