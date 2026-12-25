@@ -522,8 +522,8 @@ def test_osnap_mode_toggles_and_cross_layer_intersection(tmp_path: Path) -> None
     assert res_per_off is None
 
     # 4. Cross-layer X-INT at (300.0, 200.0) between Layer A (y=200) and Layer B (x=300)
-    layer_a = LayerModel(id="la", file_path=str(pdf_a), base_name="a.pdf", layer_name="A", page_num=0, page_width_pt=600, page_height_pt=400, is_reference=True)
-    layer_b = LayerModel(id="lb", file_path=str(pdf_b), base_name="b.pdf", layer_name="B", page_num=0, page_width_pt=600, page_height_pt=400)
+    layer_a = LayerModel(id="la", file_path=str(pdf_a), base_name="a.pdf", layer_name="A", page_num=0, page_count=1, page_width_pt=600, page_height_pt=400, is_reference=True)
+    layer_b = LayerModel(id="lb", file_path=str(pdf_b), base_name="b.pdf", layer_name="B", page_num=0, page_count=1, page_width_pt=600, page_height_pt=400)
     vindices = {(str(pdf_a), 0): vidx_a, (str(pdf_b), 0): vidx_b}
     xsnap = find_snap_across_layers(
         sheet_x=301.5,
