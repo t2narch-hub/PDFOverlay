@@ -5,9 +5,22 @@ import sys
 import time
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -23,16 +36,41 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+_POPUP_EFFECTS_DISABLED = False
+# Use 0.996 (alpha 254/255 = visually 100% solid) as fade target so Qt on Windows
+# never strips WS_EX_LAYERED at animation end (which causes a 1-frame DWM blink).
+_SMOOTH_POPUP_END_OPACITY = 0.996
+_SMOOTH_POPUP_DURATION_MS = 95
+
+
+def _disable_qt_legacy_popup_effects() -> None:
+    """Disable Qt's legacy Windows GDI QRollEffect/QAlphaWidget popup animations that cause a 1-frame flash."""
+    global _POPUP_EFFECTS_DISABLED
+    if _POPUP_EFFECTS_DISABLED:
+        return
+    app = QApplication.instance()
+    if app is None:
+        return
+    for eff in (
+        Qt.UIEffect.UI_AnimateCombo,
+        Qt.UIEffect.UI_AnimateMenu,
+        Qt.UIEffect.UI_FadeMenu,
+    ):
+        app.setEffectEnabled(eff, False)
+    _POPUP_EFFECTS_DISABLED = True
+
 
 def _apply_win11_rounded_corners(widget: QWidget) -> None:
     """
     Use Windows 11 native DWM hardware rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33).
-    Avoids WA_TranslucentBackground so popup menus & dropdowns NEVER flash black corners!
+    Cached per native HWND so DWM never re-composites/flashes on repeated opens.
     """
     if sys.platform != "win32":
         return
     try:
         hwnd = int(widget.winId())
+        if widget.property("_win11_rounded_hwnd") == hwnd:
+            return
         dwmwa_corner = 33
         dwmwcp_round = ctypes.c_int(2)  # DWMWCP_ROUND (8px native Win11 rounded corners + shadow)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -41,6 +79,7 @@ def _apply_win11_rounded_corners(widget: QWidget) -> None:
             ctypes.byref(dwmwcp_round),
             ctypes.sizeof(dwmwcp_round),
         )
+        widget.setProperty("_win11_rounded_hwnd", hwnd)
     except Exception:
         pass
 
@@ -193,27 +232,46 @@ class FluentItemDelegate(QStyledItemDelegate):
 
 
 class FluentMenu(QMenu):
-    """Windows 11 DWM hardware-rounded Swiss CAD Precision stack menu (zero black-corner flash)."""
+    """Windows 11 DWM hardware-rounded Swiss CAD Precision stack menu (zero flash, smooth 95ms fade-in)."""
 
     def __init__(self, title: str = "", parent=None) -> None:
         super().__init__(title, parent)
+        _disable_qt_legacy_popup_effects()
         self.setStyleSheet(FLUENT_MENU_QSS)
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(_SMOOTH_POPUP_DURATION_MS)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-    def showEvent(self, event) -> None:
-        _apply_win11_rounded_corners(self)
-        super().showEvent(event)
+    def setVisible(self, visible: bool) -> None:
+        if visible:
+            _disable_qt_legacy_popup_effects()
+            _apply_win11_rounded_corners(self)
+            self._fade_anim.stop()
+            app = QApplication.instance()
+            use_fade = app is not None and app.platformName() != "offscreen"
+            self.setWindowOpacity(0.0 if use_fade else 1.0)
+            super().setVisible(True)
+            if use_fade:
+                self._fade_anim.setStartValue(0.0)
+                self._fade_anim.setEndValue(_SMOOTH_POPUP_END_OPACITY)
+                self._fade_anim.start()
+        else:
+            self._fade_anim.stop()
+            super().setVisible(False)
 
 
 class FluentComboBox(QComboBox):
     """
     Swiss CAD Precision unified dropdown:
     - Crisp vector chevron painted directly via QPainter (zero blurry PNG!).
-    - Always opens cleanly BELOW the button with Win11 DWM 8px rounded corners.
+    - Zero-flash smooth 95ms OutCubic fade-in (disables Qt's glitchy GDI QRollEffect,
+      pre-locks geometry & Win11 DWM rounded corners before show, flips cleanly at screen edges).
     - Unified Stack Menu popup with fixed 28px rows, active Cobalt tint & vector checkmark.
     """
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        _disable_qt_legacy_popup_effects()
         self._popup_open = False
         view = QListView(self)
         view.setFrameShape(QFrame.Shape.NoFrame)
@@ -228,23 +286,62 @@ class FluentComboBox(QComboBox):
 
         popup = self.view().window()
         popup.setStyleSheet("background-color: #ffffff; border: none;")
+        self._fade_anim = QPropertyAnimation(popup, b"windowOpacity", self)
+        self._fade_anim.setDuration(_SMOOTH_POPUP_DURATION_MS)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _compute_popup_pos(self, pop_w: int, pop_h: int) -> QPoint:
+        """Position popup cleanly 3px below button, flipping above if near bottom screen edge."""
+        below = self.mapToGlobal(QPoint(0, self.height() + 3))
+        x, y = below.x(), below.y()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if y + pop_h > avail.bottom() - 4:
+                above_y = self.mapToGlobal(QPoint(0, -pop_h - 3)).y()
+                if above_y >= avail.top() + 4:
+                    y = above_y
+                else:
+                    y = max(avail.top() + 4, avail.bottom() - pop_h - 4)
+            x = max(avail.left() + 4, min(x, avail.right() - pop_w - 4))
+        return QPoint(x, y)
 
     def showPopup(self) -> None:
+        _disable_qt_legacy_popup_effects()
         self._popup_open = True
         self.update()
+
         popup = self.view().window()
-        _apply_win11_rounded_corners(popup)
-        super().showPopup()
-        _apply_win11_rounded_corners(popup)
+        self._fade_anim.stop()
+
+        # Compute & lock final geometry + DWM rounded corners BEFORE super().showPopup()
+        # so Windows never paints a 1-frame flash at Qt's default size/position.
         min_w = max(self.width(), self.view().sizeHintForColumn(0) + 46, 124)
-        vis_rows = min(self.count(), self.maxVisibleItems(), 10)
+        vis_rows = max(1, min(self.count(), self.maxVisibleItems(), 10))
         # QListView setSpacing(2) adds 2px top + 2px bottom per row -> ROW_HEIGHT + 4 per row
         target_h = vis_rows * (FluentItemDelegate.ROW_HEIGHT + 4) + 14
+        target_pos = self._compute_popup_pos(min_w, target_h)
+
         popup.setFixedSize(min_w, target_h)
-        below = self.mapToGlobal(QPoint(0, self.height() + 3))
-        popup.move(below)
+        _apply_win11_rounded_corners(popup)
+
+        app = QApplication.instance()
+        use_fade = app is not None and app.platformName() != "offscreen"
+        if use_fade:
+            popup.setWindowOpacity(0.0)
+        else:
+            popup.setWindowOpacity(1.0)
+
+        super().showPopup()
+        popup.move(target_pos)
+
+        if use_fade:
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(_SMOOTH_POPUP_END_OPACITY)
+            self._fade_anim.start()
 
     def hidePopup(self) -> None:
+        self._fade_anim.stop()
         self._popup_open = False
         super().hidePopup()
         self.update()

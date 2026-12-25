@@ -364,6 +364,30 @@ def test_fluent_combobox_popup_height_never_clips_last_row() -> None:
 
         cb.hidePopup()
         app.processEvents()
+
+        # Verify zero-flash smooth popup configuration (Qt legacy GDI roll/fade effects disabled)
+        from PySide6.QtCore import Qt
+
+        assert not app.isEffectEnabled(Qt.UIEffect.UI_AnimateCombo)
+        assert not app.isEffectEnabled(Qt.UIEffect.UI_AnimateMenu)
+        assert not app.isEffectEnabled(Qt.UIEffect.UI_FadeMenu)
+        assert cb._fade_anim.propertyName() == b"windowOpacity"
+
+        # Repeated open/close cycle stays stable
+        cb.showPopup()
+        app.processEvents()
+        assert popup.height() >= min_expected_h
+        cb.hidePopup()
+        app.processEvents()
+
+        # Verify FluentMenu also configures smooth fade-in
+        menu = FluentMenu("TestMenu", win)
+        menu.addAction("Item 1")
+        assert menu._fade_anim.propertyName() == b"windowOpacity"
+        menu.setVisible(True)
+        app.processEvents()
+        menu.setVisible(False)
+        app.processEvents()
     finally:
         for t in win._tabs:
             t.is_modified = False
