@@ -139,7 +139,7 @@ class OverlayCanvasView(QWidget):
         self.blend_mode: str = "multiply"
         self.enhance_thin_lines: bool = True
 
-        self._layer_images: Dict[str, Tuple[QImage, np.ndarray, int]] = {}
+        self._layer_images: Dict[str, Tuple[QImage, np.ndarray, int, str, int]] = {}
 
         # Viewport camera (sheet pt -> screen px: screen = sheet * zoom + pan)
         self.zoom: float = 1.0
@@ -156,7 +156,10 @@ class OverlayCanvasView(QWidget):
         self.snap_int: bool = True
         self.snap_end: bool = True
         self.snap_mid: bool = True
+        self.snap_cen: bool = True
+        self.snap_per: bool = True
         self.snap_axis: bool = True
+        self.snap_nea: bool = True
 
         # Default Dimension styling (sharp CAD defaults, supports down to 1pt!)
         self.dim_color: str = "#d90429"
@@ -385,11 +388,20 @@ class OverlayCanvasView(QWidget):
             existing = self._layer_images.get(layer.id)
 
             if not layer.keep_original_color:
-                # Instant <0.2ms palette swap if grayscale Format_Indexed8 buffer at same DPI already exists!
-                if existing is not None and existing[2] == safe_dpi and existing[0].format() == QImage.Format.Format_Indexed8:
+                # Instant <0.2ms palette swap if grayscale Format_Indexed8 buffer for same file/page/DPI exists!
+                if (
+                    existing is not None
+                    and len(existing) >= 5
+                    and existing[2] == safe_dpi
+                    and existing[3] == layer.file_path
+                    and existing[4] == layer.page_num
+                    and existing[0].format() == QImage.Format.Format_Indexed8
+                ):
                     existing[0].setColorTable(
                         self._build_color_table(layer.color, layer.opacity, self.enhance_thin_lines)
                     )
+                    if (layer.file_path, layer.page_num) not in self.doc_manager.vector_indices:
+                        self.doc_manager.get_vector_index(layer.file_path, layer.page_num)
                     return
 
                 gray = self.doc_manager.render_page_gray_array(
@@ -401,7 +413,7 @@ class OverlayCanvasView(QWidget):
                 qimg.setColorTable(
                     self._build_color_table(layer.color, layer.opacity, self.enhance_thin_lines)
                 )
-                self._layer_images[layer.id] = (qimg, gray, safe_dpi)
+                self._layer_images[layer.id] = (qimg, gray, safe_dpi, layer.file_path, layer.page_num)
             else:
                 rgb = self.doc_manager.render_page_rgb_array(
                     layer.file_path, layer.page_num, dpi=safe_dpi, use_cache=True
@@ -416,7 +428,7 @@ class OverlayCanvasView(QWidget):
                 recolored = np.ascontiguousarray(recolored)
                 h, w, _ = recolored.shape
                 qimg = QImage(recolored.data, w, h, w * 3, QImage.Format.Format_RGB888)
-                self._layer_images[layer.id] = (qimg, recolored, safe_dpi)
+                self._layer_images[layer.id] = (qimg, recolored, safe_dpi, layer.file_path, layer.page_num)
 
             self.doc_manager.get_vector_index(layer.file_path, layer.page_num)
         except Exception as exc:
@@ -615,6 +627,14 @@ class OverlayCanvasView(QWidget):
         elif self.tool == "crop_poly" and self._crop_poly_pts:
             ref_pt_sheet = self._crop_poly_pts[-1]
 
+        # Guarantee every visible target layer has a vector snap index (even after page repick/project reload)
+        for layer in target_layers:
+            if layer.visible and (layer.file_path, layer.page_num) not in self.doc_manager.vector_indices:
+                try:
+                    self.doc_manager.get_vector_index(layer.file_path, layer.page_num)
+                except Exception:
+                    pass
+
         return find_snap_across_layers(
             sheet_x=sheet_x,
             sheet_y=sheet_y,
@@ -629,6 +649,9 @@ class OverlayCanvasView(QWidget):
             axis_only=axis_only,
             preferred_layer_id=preferred_layer_id,
             ref_pt_sheet=ref_pt_sheet,
+            enable_cen=self.snap_cen,
+            enable_per=self.snap_per,
+            enable_nea=self.snap_nea,
         )
 
     def _effective_cursor_point(self, modifiers: Qt.KeyboardModifier) -> Tuple[float, float]:
@@ -1662,7 +1685,7 @@ class OverlayCanvasView(QWidget):
             cached = self._layer_images.get(layer.id)
             if cached is None:
                 continue
-            qimg, _, _actual_dpi = cached
+            qimg = cached[0]
             eff = layer.effective_scale(ref_scale)
             painter.save()
             painter.translate(layer.dx_mm * PT_PER_MM, layer.dy_mm * PT_PER_MM)

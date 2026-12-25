@@ -206,7 +206,7 @@ def test_swiss_cad_precision_icons_and_toolbar_smoke() -> None:
     for name in (
         "add", "open", "save", "trash", "thin_lines", "export_dims", "zoom_fit",
         "export_pdf", "export_dxf", "batch", "osnap", "snap_int", "snap_end",
-        "snap_mid", "snap_axis", "select", "move", "align_1pt", "align_axis_x",
+        "snap_mid", "snap_cen", "snap_per", "snap_axis", "snap_nea", "select", "move", "align_1pt", "align_axis_x",
         "align_axis_y", "align_2pt", "rot_ccw", "rot_cw", "flip_h", "flip_v",
         "crop_rect", "crop_poly", "dim_distance", "dim_perimeter", "dim_area",
         "text_note", "scale_2pt", "auto_grid", "text_size_a", "line_weight",

@@ -149,7 +149,7 @@ def _seg_intersect(
     y3: float,
     x4: float,
     y4: float,
-    tol_pt: float = 0.35,
+    tol_pt: float = 0.45,
 ) -> Optional[Tuple[float, float]]:
     """Compute exact intersection of two 2D segments with small endpoint gap tolerance."""
     if (
@@ -194,7 +194,7 @@ def _line_circle_intersections(
     cx: float,
     cy: float,
     r: float,
-    tol_pt: float = 0.35,
+    tol_pt: float = 0.45,
 ) -> List[Point2D]:
     dx = x2 - x1
     dy = y2 - y1
@@ -243,15 +243,27 @@ def _closest_point_on_segment(
     return (cx, cy, math.hypot(px - cx, py - cy), t_raw)
 
 
+def _is_white_or_empty_fill(fill_raw, fill_opacity) -> bool:
+    if fill_raw is None:
+        return True
+    if fill_opacity is not None and float(fill_opacity) <= 0.01:
+        return True
+    if isinstance(fill_raw, (int, float)):
+        return float(fill_raw) >= 0.97
+    if isinstance(fill_raw, (tuple, list)) and len(fill_raw) >= 3:
+        return min(float(fill_raw[0]), float(fill_raw[1]), float(fill_raw[2])) >= 0.97
+    return False
+
+
 class PageVectorIndex:
     """
     Fast spatial-hashed vector geometry index for a single PDF page (in local PDF points).
-    Supports AutoCAD OSNAP: INT (seg×seg, seg×circle, grid×seg), END, QUA, CEN, MID,
-    PER (from ref point), continuous GRID axis, AXIS, and NEA.
+    Supports AutoCAD OSNAP: INT (seg×seg, seg×circle, grid×seg, cross-layer), END, QUA, CEN,
+    MID, PER (from ref point), continuous GRID axis, AXIS, and NEA.
     """
 
     CELL_SIZE: float = 24.0  # PDF points (~8.5 mm on paper)
-    SOFT_SEG_BUDGET: int = 220000
+    SOFT_SEG_BUDGET: int = 500000
 
     def __init__(
         self,
@@ -322,13 +334,23 @@ class PageVectorIndex:
     @classmethod
     def from_pdf_page(cls, page: fitz.Page) -> "PageVectorIndex":
         """
-        Extract 100% of stroked vector geometry, circles & construction grid axes from a PDF page
-        (never breaking early on heavy A0 sheets), AND always inject the 4 exact paper sheet edges.
+        Extract 100% of stroked CAD geometry AND structural filled CAD geometry (columns, walls,
+        beams, thick plotted polylines), deduplicated with high budget (500k), plus circles,
+        construction grid axes, and the 4 exact paper sheet boundary edges.
         """
         segments: List[Segment] = []
         circles: List[Circle2D] = []
         extra_points: List[Point2D] = []
         grid_layer_segments: List[Segment] = []
+
+        seen_segs: Set[Tuple[int, int, int, int]] = set()
+        seen_pts: Set[Tuple[int, int]] = set()
+
+        def _add_extra_pt(px: float, py: float) -> None:
+            k = (int(round(px * 20.0)), int(round(py * 20.0)))
+            if k not in seen_pts:
+                seen_pts.add(k)
+                extra_points.append((px, py))
 
         rect = page.rect
         x0_off = float(rect.x0)
@@ -336,12 +358,16 @@ class PageVectorIndex:
         w = float(rect.width)
         h = float(rect.height)
         if w > 1.0 and h > 1.0:
-            segments.extend([
+            for seg in (
                 (0.0, 0.0, w, 0.0),
                 (w, 0.0, w, h),
                 (w, h, 0.0, h),
                 (0.0, h, 0.0, 0.0),
-            ])
+            ):
+                segments.append(seg)
+                q1 = (int(round(seg[0] * 20.0)), int(round(seg[1] * 20.0)))
+                q2 = (int(round(seg[2] * 20.0)), int(round(seg[3] * 20.0)))
+                seen_segs.add((q1[0], q1[1], q2[0], q2[1]) if q1 <= q2 else (q2[0], q2[1], q1[0], q1[1]))
 
         try:
             drawings = page.get_drawings()
@@ -349,7 +375,9 @@ class PageVectorIndex:
             return cls(segments)
 
         min_len2 = 0.45 * 0.45
-        long_min_len2 = 16.0  # 4.0 pt fallback only above 220k segments (never drops grids/walls!)
+        overflow_min_len2 = 1.2 * 1.2  # Gentle 1.2pt fallback only above 500k unique segments
+        page_bg_w = w * 0.98
+        page_bg_h = h * 0.98
 
         for path in drawings:
             items = path.get("items")
@@ -357,47 +385,117 @@ class PageVectorIndex:
                 continue
 
             stroke_raw = path.get("color")
+            stroke_op = path.get("stroke_opacity")
+            if stroke_raw is not None and stroke_op is not None and float(stroke_op) <= 0.01:
+                stroke_raw = None
             layer_name = (path.get("layer") or "").lower()
             is_grid_layer = bool(layer_name) and any(kw in layer_name for kw in _GRID_LAYER_KEYWORDS)
 
-            # Skip fill-only solid hatch polygons (except thin filled line-rects plotted as lines)
+            cur_min_len2 = (
+                min_len2
+                if (is_grid_layer or len(segments) < cls.SOFT_SEG_BUDGET)
+                else overflow_min_len2
+            )
+
+            def _add_seg(ax: float, ay: float, bx: float, by: float) -> None:
+                dx = bx - ax
+                dy = by - ay
+                if dx * dx + dy * dy < cur_min_len2:
+                    return
+                qx1 = int(round(ax * 20.0))
+                qy1 = int(round(ay * 20.0))
+                qx2 = int(round(bx * 20.0))
+                qy2 = int(round(by * 20.0))
+                key = (qx1, qy1, qx2, qy2) if (qx1, qy1) <= (qx2, qy2) else (qx2, qy2, qx1, qy1)
+                if key in seen_segs:
+                    return
+                seen_segs.add(key)
+                seg = (ax, ay, bx, by)
+                segments.append(seg)
+                if is_grid_layer:
+                    grid_layer_segments.append(seg)
+
+            # Handle fill-only paths (Revit/AutoCAD walls, columns, beams, ramps, thick polylines)
+            # while skipping pure-white background masks, tiny glyph dots, and giant solid-hatch blobs.
             if stroke_raw is None:
+                if _is_white_or_empty_fill(path.get("fill"), path.get("fill_opacity")):
+                    continue
+                if len(items) > 256:
+                    continue
+                p_rect = path.get("rect")
+                if p_rect is not None:
+                    prw = abs(float(p_rect.x1) - float(p_rect.x0))
+                    prh = abs(float(p_rect.y1) - float(p_rect.y0))
+                    if max(prw, prh) < 2.2:
+                        continue
+                    if prw >= page_bg_w and prh >= page_bg_h:
+                        continue
+
                 if len(items) == 1 and items[0][0] == "re":
                     r = items[0][1]
-                    rw = abs(float(r.x1) - float(r.x0))
-                    rh = abs(float(r.y1) - float(r.y0))
-                    if min(rw, rh) <= 1.6 and max(rw, rh) >= 10.0:
+                    rx0 = float(r.x0) - x0_off
+                    ry0 = float(r.y0) - y0_off
+                    rx1 = float(r.x1) - x0_off
+                    ry1 = float(r.y1) - y0_off
+                    rw = abs(rx1 - rx0)
+                    rh = abs(ry1 - ry0)
+                    if max(rw, rh) < 2.2 or (rw >= page_bg_w and rh >= page_bg_h):
+                        continue
+                    if min(rw, rh) <= 1.8:
+                        # Thin plotted line/dash rendered as filled rect -> extract exact centerline
                         if rw >= rh:
-                            ym = 0.5 * (float(r.y0) + float(r.y1)) - y0_off
-                            seg = (float(r.x0) - x0_off, ym, float(r.x1) - x0_off, ym)
+                            ym = 0.5 * (ry0 + ry1)
+                            _add_seg(rx0, ym, rx1, ym)
                         else:
-                            xm = 0.5 * (float(r.x0) + float(r.x1)) - x0_off
-                            seg = (xm, float(r.y0) - y0_off, xm, float(r.y1) - y0_off)
-                        segments.append(seg)
-                        if is_grid_layer:
-                            grid_layer_segments.append(seg)
-                continue
+                            xm = 0.5 * (rx0 + rx1)
+                            _add_seg(xm, ry0, xm, ry1)
+                    else:
+                        # Structural filled rectangle (column, wall, beam, mullion) -> 4 outer edges
+                        _add_seg(rx0, ry0, rx1, ry0)
+                        _add_seg(rx1, ry0, rx1, ry1)
+                        _add_seg(rx1, ry1, rx0, ry1)
+                        _add_seg(rx0, ry1, rx0, ry0)
+                    continue
 
-            cur_min_len2 = long_min_len2 if len(segments) >= cls.SOFT_SEG_BUDGET else min_len2
+                if len(items) == 1 and items[0][0] == "qu":
+                    q = items[0][1]
+                    pts_q = (
+                        (float(q.ul.x) - x0_off, float(q.ul.y) - y0_off),
+                        (float(q.ur.x) - x0_off, float(q.ur.y) - y0_off),
+                        (float(q.lr.x) - x0_off, float(q.lr.y) - y0_off),
+                        (float(q.ll.x) - x0_off, float(q.ll.y) - y0_off),
+                    )
+                    l01 = math.hypot(pts_q[1][0] - pts_q[0][0], pts_q[1][1] - pts_q[0][1])
+                    l12 = math.hypot(pts_q[2][0] - pts_q[1][0], pts_q[2][1] - pts_q[1][1])
+                    if max(l01, l12) < 2.2:
+                        continue
+                    if min(l01, l12) <= 1.8:
+                        if l01 >= l12:
+                            m0 = (0.5 * (pts_q[0][0] + pts_q[3][0]), 0.5 * (pts_q[0][1] + pts_q[3][1]))
+                            m1 = (0.5 * (pts_q[1][0] + pts_q[2][0]), 0.5 * (pts_q[1][1] + pts_q[2][1]))
+                        else:
+                            m0 = (0.5 * (pts_q[0][0] + pts_q[1][0]), 0.5 * (pts_q[0][1] + pts_q[1][1]))
+                            m1 = (0.5 * (pts_q[2][0] + pts_q[3][0]), 0.5 * (pts_q[2][1] + pts_q[3][1]))
+                        _add_seg(m0[0], m0[1], m1[0], m1[1])
+                    else:
+                        for i_q in range(4):
+                            a_q = pts_q[i_q]
+                            b_q = pts_q[(i_q + 1) % 4]
+                            _add_seg(a_q[0], a_q[1], b_q[0], b_q[1])
+                    continue
+
+                # Fall through for multi-item filled CAD polygons (walls, L/T columns, thick rotated
+                # polylines, filled circular columns/pipes) using the standard boundary extractor below!
 
             bezier_run: List[Tuple[Point2D, Point2D, Point2D, Point2D]] = []
             poly_pts: List[Point2D] = []
             poly_valid = True
 
-            def _add_seg(ax: float, ay: float, bx: float, by: float) -> None:
-                dx = bx - ax
-                dy = by - ay
-                if dx * dx + dy * dy >= cur_min_len2:
-                    seg = (ax, ay, bx, by)
-                    segments.append(seg)
-                    if is_grid_layer:
-                        grid_layer_segments.append(seg)
-
             def _flush_beziers() -> None:
                 if not bezier_run:
                     return
                 fitted = try_fit_circle_from_beziers(bezier_run)
-                if fitted is None and len(bezier_run) in (2, 3, 4, 8):
+                if fitted is None and len(bezier_run) in (2, 3, 4, 6, 8):
                     sampled: List[Point2D] = [bezier_run[0][0]]
                     for b0, b1, b2, b3 in bezier_run:
                         sampled.extend(_sample_cubic_bezier(b0, b1, b2, b3, steps=4))
@@ -407,18 +505,17 @@ class PageVectorIndex:
                 if fitted is not None:
                     circles.append(fitted)
                     for b0, _, _, b3 in bezier_run:
-                        extra_points.append(b0)
-                        extra_points.append(b3)
+                        _add_extra_pt(b0[0], b0[1])
+                        _add_extra_pt(b3[0], b3[1])
                 else:
                     for b0, b1, b2, b3 in bezier_run:
-                        extra_points.append(b0)
-                        extra_points.append(b3)
+                        _add_extra_pt(b0[0], b0[1])
+                        _add_extra_pt(b3[0], b3[1])
                         chord2 = (b3[0] - b0[0]) ** 2 + (b3[1] - b0[1]) ** 2
                         if chord2 >= 2.25:
-                            mx = 0.125 * (b0[0] + 3.0 * b1[0] + 3.0 * b2[0] + b3[0])
-                            my = 0.125 * (b0[1] + 3.0 * b1[1] + 3.0 * b2[1] + b3[1])
-                            segments.append((b0[0], b0[1], mx, my))
-                            segments.append((mx, my, b3[0], b3[1]))
+                            pts_b = [b0] + _sample_cubic_bezier(b0, b1, b2, b3, steps=4)
+                            for k_b in range(len(pts_b) - 1):
+                                _add_seg(pts_b[k_b][0], pts_b[k_b][1], pts_b[k_b + 1][0], pts_b[k_b + 1][1])
                 bezier_run.clear()
 
             for item in items:
@@ -476,9 +573,9 @@ class PageVectorIndex:
 
             _flush_beziers()
 
-            if poly_valid and 10 <= len(poly_pts) <= 129:
+            if poly_valid and 8 <= len(poly_pts) <= 129:
                 if math.hypot(poly_pts[0][0] - poly_pts[-1][0], poly_pts[0][1] - poly_pts[-1][1]) <= 0.6:
-                    c_fit = try_fit_circle_from_polyline(poly_pts)
+                    c_fit = try_fit_circle_from_polyline(poly_pts, min_vertices=8)
                     if c_fit is not None:
                         circles.append(c_fit)
 
@@ -576,6 +673,32 @@ class PageVectorIndex:
             return None
         return (res[0], res[1], res[2], res[3], res[4])
 
+    def query_near_segments_local(
+        self, lx: float, ly: float, radius_local: float, limit: int = 24
+    ) -> List[Segment]:
+        """Return up to `limit` closest local segments within `radius_local` (for cross-layer INT)."""
+        r = max(radius_local, 1e-4)
+        cand_indices = self._query_segment_indices(lx, ly, r)
+        near: List[Tuple[float, Segment]] = []
+        segments = self.segments
+        for idx in cand_indices:
+            seg = segments[idx]
+            x1, y1, x2, y2 = seg
+            if (
+                lx < min(x1, x2) - r
+                or lx > max(x1, x2) + r
+                or ly < min(y1, y2) - r
+                or ly > max(y1, y2) + r
+            ):
+                continue
+            _, _, d, _ = _closest_point_on_segment(lx, ly, x1, y1, x2, y2)
+            if d <= r:
+                near.append((d, seg))
+        if len(near) > limit:
+            near.sort(key=lambda item: item[0])
+            near = near[:limit]
+        return [s for _, s in near]
+
     def find_snap_local_ex(
         self,
         lx: float,
@@ -587,12 +710,19 @@ class PageVectorIndex:
         enable_axis: bool = True,
         axis_only: bool = False,
         ref_pt_local: Optional[Point2D] = None,
+        enable_cen: Optional[bool] = None,
+        enable_per: Optional[bool] = None,
+        enable_nea: Optional[bool] = None,
     ) -> Optional[Tuple[float, float, str, float, Optional[Segment], str]]:
         """Query best AutoCAD Osnap point in local page coordinates.
 
         Returns (snap_lx, snap_ly, kind, dist_local, segment_or_None, label).
         """
         r = max(radius_local, 1e-4)
+        use_cen = (enable_end or enable_mid) if enable_cen is None else enable_cen
+        use_per = enable_axis if enable_per is None else enable_per
+        use_nea = enable_axis if enable_nea is None else enable_nea
+
         cand_indices = self._query_segment_indices(lx, ly, r)
 
         near_segs: List[Tuple[float, float, float, Segment]] = []
@@ -645,7 +775,7 @@ class PageVectorIndex:
                     best_score = score
                     best_axis = (pt_ax[0], pt_ax[1], "AXIS", d, seg, glbl)
 
-            for d, cx, cy, seg in near_segs[:30]:
+            for d, cx, cy, seg in near_segs[:36]:
                 seg_len = math.hypot(seg[2] - seg[0], seg[3] - seg[1])
                 bonus = min(seg_len / 200.0, 1.0) * (r * 0.25)
                 score = d - bonus
@@ -654,7 +784,7 @@ class PageVectorIndex:
                     best_axis = (cx, cy, "AXIS", d, seg, "")
             return best_axis
 
-        if not near_segs and not local_circs and not local_grids:
+        if not near_segs and not local_circs and not local_grids and not self._pt_grid:
             return None
 
         best_int = None
@@ -666,9 +796,9 @@ class PageVectorIndex:
         best_grid = None
         best_nea = None
 
-        # 1. Intersections: seg×seg (top 44), seg×circle, grid×grid, grid×seg
+        # 1. Intersections: seg×seg (top 60), seg×circle, grid×grid, grid×seg
         if enable_int:
-            top = near_segs[:44]
+            top = near_segs[:60]
             n_top = len(top)
             for i in range(n_top):
                 s1 = top[i][3]
@@ -704,8 +834,9 @@ class PageVectorIndex:
                             if d <= r and (best_int is None or d < best_int[3]):
                                 best_int = (pt[0], pt[1], "INT", d, gseg, glbl)
 
-        # 2. Endpoints, Midpoints & Nearest on segment
-        for d_line, cx, cy, seg in near_segs[:64]:
+        # 2. Endpoints, Midpoints & Nearest on segment (top 96)
+        nea_max_r = r * 0.72
+        for d_line, cx, cy, seg in near_segs[:96]:
             x1, y1, x2, y2 = seg
             if enable_end:
                 d1 = math.hypot(x1 - lx, y1 - ly)
@@ -719,7 +850,7 @@ class PageVectorIndex:
                 dm = math.hypot(mx - lx, my - ly)
                 if dm <= r and (best_mid is None or dm < best_mid[3]):
                     best_mid = (mx, my, "MID", dm, seg, "")
-            if enable_axis and best_nea is None:
+            if use_nea and best_nea is None and d_line <= nea_max_r:
                 best_nea = (cx, cy, "NEA", d_line, seg, "")
 
         # Extra Bezier anchor endpoints
@@ -735,7 +866,7 @@ class PageVectorIndex:
                                 best_end = (px, py, "END", dp, None, "")
 
         # 3. Circle Quadrants (QUA) & Centers (CEN)
-        if local_circs and (enable_end or enable_mid):
+        if local_circs and use_cen:
             for ccx, ccy, cr in local_circs:
                 dc = math.hypot(ccx - lx, ccy - ly)
                 if dc <= r and (best_cen is None or dc < best_cen[3]):
@@ -746,9 +877,9 @@ class PageVectorIndex:
                         best_qua = (qx, qy, "QUA", dq, None, "")
 
         # 4. Perpendicular from reference point (e.g. Dim/Calib Point 1 -> Point 2)
-        if ref_pt_local is not None and enable_axis:
+        if ref_pt_local is not None and use_per:
             rx, ry = ref_pt_local
-            for _, _, _, seg in near_segs[:44]:
+            for _, _, _, seg in near_segs[:64]:
                 qx, qy, _, t_raw = _closest_point_on_segment(rx, ry, seg[0], seg[1], seg[2], seg[3])
                 if 0.0 <= t_raw <= 1.0:
                     d_cur = math.hypot(qx - lx, qy - ly)
@@ -840,8 +971,11 @@ def find_snap_across_layers(
     axis_only: bool = False,
     preferred_layer_id: Optional[str] = None,
     ref_pt_sheet: Optional[Tuple[float, float]] = None,
+    enable_cen: Optional[bool] = None,
+    enable_per: Optional[bool] = None,
+    enable_nea: Optional[bool] = None,
 ) -> Optional[SnapResult]:
-    """Find the closest / highest-priority vector snap across the given layers."""
+    """Find the closest / highest-priority vector snap across the given layers (including cross-layer INT)."""
     bonuses = {
         "INT": radius_sheet_pt * 0.28,
         "END": radius_sheet_pt * 0.22,
@@ -856,6 +990,7 @@ def find_snap_across_layers(
     pref_bonus = radius_sheet_pt * 0.08
     best: Optional[SnapResult] = None
     best_score = float("inf")
+    active_layers: List[Tuple[LayerModel, PageVectorIndex, float]] = []
 
     for layer in layers:
         if not layer.visible:
@@ -864,6 +999,7 @@ def find_snap_across_layers(
         if vidx is None:
             continue
         eff_s = max(1e-6, layer.effective_scale(ref_drawing_scale))
+        active_layers.append((layer, vidx, eff_s))
         lx, ly = layer.sheet_to_local(sheet_x, sheet_y, ref_drawing_scale)
         ref_local = (
             layer.sheet_to_local(ref_pt_sheet[0], ref_pt_sheet[1], ref_drawing_scale)
@@ -880,6 +1016,9 @@ def find_snap_across_layers(
             enable_axis=enable_axis,
             axis_only=axis_only,
             ref_pt_local=ref_local,
+            enable_cen=enable_cen,
+            enable_per=enable_per,
+            enable_nea=enable_nea,
         )
         if res is None:
             continue
@@ -914,4 +1053,60 @@ def find_snap_across_layers(
                 axis_orientation=orient,
                 label=label,
             )
+
+    # Cross-layer segment × segment intersection (e.g. Arch wall × Struct grid across overlaid PDFs)
+    if enable_int and not axis_only and len(active_layers) >= 2:
+        layer_sheet_segs: List[Tuple[LayerModel, List[Segment]]] = []
+        for layer, vidx, eff_s in active_layers:
+            lx, ly = layer.sheet_to_local(sheet_x, sheet_y, ref_drawing_scale)
+            local_segs = vidx.query_near_segments_local(lx, ly, radius_sheet_pt / eff_s, limit=24)
+            if not local_segs:
+                continue
+            s_segs: List[Segment] = []
+            for seg in local_segs:
+                p1s = layer.local_to_sheet(seg[0], seg[1], ref_drawing_scale)
+                p2s = layer.local_to_sheet(seg[2], seg[3], ref_drawing_scale)
+                s_segs.append((p1s[0], p1s[1], p2s[0], p2s[1]))
+            layer_sheet_segs.append((layer, s_segs))
+
+        n_ls = len(layer_sheet_segs)
+        if n_ls >= 2:
+            int_bonus = bonuses["INT"]
+            for i in range(n_ls):
+                layer_a, segs_a = layer_sheet_segs[i]
+                for j in range(i + 1, n_ls):
+                    layer_b, segs_b = layer_sheet_segs[j]
+                    for sa in segs_a:
+                        for sb in segs_b:
+                            pt = _seg_intersect(sa[0], sa[1], sa[2], sa[3], sb[0], sb[1], sb[2], sb[3])
+                            if pt is None:
+                                continue
+                            d_sheet = math.hypot(pt[0] - sheet_x, pt[1] - sheet_y)
+                            if d_sheet > radius_sheet_pt:
+                                continue
+                            la_x, la_y = layer_a.sheet_to_local(pt[0], pt[1], ref_drawing_scale)
+                            if layer_a.has_clip() and not layer_a.point_in_clip_local(la_x, la_y, margin=1.0):
+                                continue
+                            lb_x, lb_y = layer_b.sheet_to_local(pt[0], pt[1], ref_drawing_scale)
+                            if layer_b.has_clip() and not layer_b.point_in_clip_local(lb_x, lb_y, margin=1.0):
+                                continue
+                            score = d_sheet - int_bonus
+                            if preferred_layer_id in (layer_a.id, layer_b.id):
+                                score -= pref_bonus
+                            if score < best_score:
+                                best_score = score
+                                anchor_layer = layer_a if preferred_layer_id != layer_b.id else layer_b
+                                alx, aly = (la_x, la_y) if anchor_layer.id == layer_a.id else (lb_x, lb_y)
+                                best = SnapResult(
+                                    sheet_x=pt[0],
+                                    sheet_y=pt[1],
+                                    local_x=alx,
+                                    local_y=aly,
+                                    kind="INT",
+                                    layer_id=anchor_layer.id,
+                                    distance_pt=d_sheet,
+                                    axis_segment_sheet=((sa[0], sa[1]), (sa[2], sa[3])),
+                                    axis_orientation=classify_segment_orientation((sa[0], sa[1]), (sa[2], sa[3])),
+                                    label="X-INT",
+                                )
     return best

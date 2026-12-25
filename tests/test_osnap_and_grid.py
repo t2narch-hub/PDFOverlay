@@ -395,3 +395,154 @@ def test_scale_2pt_ortho_dialog_exact_math_pivot_and_sidebar_sync(tmp_path: Path
         win.close()
         app.processEvents()
 
+
+def test_osnap_extracts_filled_cad_geometry_and_deduplicates(tmp_path: Path) -> None:
+    """Fill-only Revit/AutoCAD walls, columns, thin filled lines & polygons must snap cleanly,
+    while white background masks are ignored and duplicate overlapping strokes are deduplicated."""
+    pdf_path = tmp_path / "filled_cad_plan.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=800, height=600)
+
+    sh = page.new_shape()
+    # 1. Pure white full-page background fill -> MUST be ignored (no spurious extra segments)
+    sh.draw_rect(fitz.Rect(0, 0, 800, 600))
+    sh.finish(fill=(1.0, 1.0, 1.0), color=None)
+
+    # 2. Fill-only structural column rectangle (no stroke!) at (100, 100) .. (140, 160)
+    sh.draw_rect(fitz.Rect(100.0, 100.0, 140.0, 160.0))
+    sh.finish(fill=(0.85, 0.2, 0.2), color=None)
+
+    # 3. Thin fill-only line plotted as 1.0pt thick rect -> centerline at y = 250.0
+    sh.draw_rect(fitz.Rect(100.0, 249.5, 320.0, 250.5))
+    sh.finish(fill=(0.1, 0.1, 0.1), color=None)
+
+    # 4. Multi-item fill-only L-shaped wall polygon (no stroke!)
+    l_wall = [
+        fitz.Point(400.0, 100.0),
+        fitz.Point(520.0, 100.0),
+        fitz.Point(520.0, 120.0),
+        fitz.Point(420.0, 120.0),
+        fitz.Point(420.0, 240.0),
+        fitz.Point(400.0, 240.0),
+        fitz.Point(400.0, 100.0),
+    ]
+    sh.draw_polyline(l_wall)
+    sh.finish(fill=(0.7, 0.7, 0.7), color=None)
+
+    # 5. 50 identical overlapping stroked lines -> must deduplicate to 1 segment!
+    for _ in range(50):
+        sh.draw_line(fitz.Point(50.0, 400.0), fitz.Point(250.0, 400.0))
+    sh.finish(color=(0, 0, 0), width=0.5)
+    sh.commit()
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doc2 = fitz.open(str(pdf_path))
+    try:
+        vidx = PageVectorIndex.from_pdf_page(doc2[0])
+    finally:
+        doc2.close()
+
+    # Deduplication check: 4 sheet borders + 4 col edges + 1 thin centerline + 6 L-wall edges + 1 deduped line = 16
+    assert len(vidx.segments) <= 20, f"Expected deduplicated segments <= 20, got {len(vidx.segments)}"
+
+    # Corner of fill-only column snaps accurately as INT/END
+    res_col = vidx.find_snap_local_ex(101.2, 100.8, radius_local=8.0)
+    assert res_col is not None
+    assert res_col[2] in ("INT", "END")
+    assert math.hypot(res_col[0] - 100.0, res_col[1] - 100.0) < 0.2
+
+    # Centerline endpoint of thin fill-only line snaps to (320.0, 250.0)
+    res_thin = vidx.find_snap_local_ex(319.0, 251.0, radius_local=8.0)
+    assert res_thin is not None
+    assert math.hypot(res_thin[0] - 320.0, res_thin[1] - 250.0) < 0.2
+
+    # Inner corner of multi-item fill-only L-wall snaps to (420.0, 120.0)
+    res_wall = vidx.find_snap_local_ex(421.0, 119.0, radius_local=8.0)
+    assert res_wall is not None
+    assert res_wall[2] in ("INT", "END")
+    assert math.hypot(res_wall[0] - 420.0, res_wall[1] - 120.0) < 0.2
+
+
+def test_osnap_mode_toggles_and_cross_layer_intersection(tmp_path: Path) -> None:
+    """Verify independent CEN/PER/NEA toggles and cross-layer X-INT snapping across 2 overlaid layers."""
+    pdf_a = tmp_path / "layer_a.pdf"
+    pdf_b = tmp_path / "layer_b.pdf"
+
+    doc_a = fitz.open()
+    pa = doc_a.new_page(width=600, height=400)
+    sha = pa.new_shape()
+    sha.draw_line(fitz.Point(50.0, 200.0), fitz.Point(550.0, 200.0))  # Horizontal line y=200
+    sha.draw_circle(fitz.Point(150.0, 100.0), 20.0)                  # Circle centered at (150, 100)
+    sha.finish(color=(0, 0, 0), width=0.6)
+    sha.commit()
+    doc_a.save(str(pdf_a))
+    doc_a.close()
+
+    doc_b = fitz.open()
+    pb = doc_b.new_page(width=600, height=400)
+    shb = pb.new_shape()
+    shb.draw_line(fitz.Point(300.0, 50.0), fitz.Point(300.0, 350.0))  # Vertical line x=300
+    shb.finish(color=(0, 0, 0), width=0.6)
+    shb.commit()
+    doc_b.save(str(pdf_b))
+    doc_b.close()
+
+    da = fitz.open(str(pdf_a))
+    db = fitz.open(str(pdf_b))
+    try:
+        vidx_a = PageVectorIndex.from_pdf_page(da[0])
+        vidx_b = PageVectorIndex.from_pdf_page(db[0])
+    finally:
+        da.close()
+        db.close()
+
+    # 1. Independent CEN toggle
+    res_cen_on = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=True, enable_nea=False)
+    assert res_cen_on is not None and res_cen_on[2] == "CEN"
+    res_cen_off = vidx_a.find_snap_local_ex(151.0, 100.5, radius_local=10.0, enable_cen=False, enable_nea=False)
+    assert res_cen_off is None
+
+    # 2. Independent NEA toggle on open middle of segment (away from END and MID=300)
+    res_nea_on = vidx_a.find_snap_local_ex(180.0, 202.0, radius_local=10.0, enable_nea=True)
+    assert res_nea_on is not None and res_nea_on[2] == "NEA"
+    res_nea_off = vidx_a.find_snap_local_ex(180.0, 202.0, radius_local=10.0, enable_nea=False)
+    assert res_nea_off is None
+
+    # 3. Independent PER toggle from ref_pt (180, 120) onto y=200 line
+    res_per_on = vidx_a.find_snap_local_ex(
+        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=True, enable_nea=False
+    )
+    assert res_per_on is not None and res_per_on[2] == "PER"
+    assert abs(res_per_on[0] - 180.0) < 0.2 and abs(res_per_on[1] - 200.0) < 0.2
+    res_per_off = vidx_a.find_snap_local_ex(
+        181.0, 201.0, radius_local=10.0, ref_pt_local=(180.0, 120.0), enable_per=False, enable_nea=False
+    )
+    assert res_per_off is None
+
+    # 4. Cross-layer X-INT at (300.0, 200.0) between Layer A (y=200) and Layer B (x=300)
+    layer_a = LayerModel(id="la", file_path=str(pdf_a), base_name="a.pdf", layer_name="A", page_num=0, page_width_pt=600, page_height_pt=400, is_reference=True)
+    layer_b = LayerModel(id="lb", file_path=str(pdf_b), base_name="b.pdf", layer_name="B", page_num=0, page_width_pt=600, page_height_pt=400)
+    vindices = {(str(pdf_a), 0): vidx_a, (str(pdf_b), 0): vidx_b}
+    xsnap = find_snap_across_layers(
+        sheet_x=301.5,
+        sheet_y=198.5,
+        radius_sheet_pt=12.0,
+        layers=[layer_a, layer_b],
+        vector_indices=vindices,
+        ref_drawing_scale=100.0,
+        enable_int=True,
+        enable_end=False,
+        enable_mid=False,
+        enable_axis=False,
+        enable_cen=False,
+        enable_per=False,
+        enable_nea=False,
+    )
+    assert xsnap is not None
+    assert xsnap.kind == "INT"
+    assert xsnap.label == "X-INT"
+    assert math.hypot(xsnap.sheet_x - 300.0, xsnap.sheet_y - 200.0) < 0.2
+
+

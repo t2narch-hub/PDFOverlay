@@ -1706,17 +1706,48 @@ class MainWindow(QMainWindow):
             checked=True,
             obj_name="IconToggleBlue",
         )
+        self.chk_snap_cen = self._make_icon_btn(
+            "snap_cen",
+            self._cad_tip("OSNAP: Center & Quadrant (CEN/QUA)", "", "Snap to circle centers and 4 quadrant points (grid bubbles, columns, pipes)."),
+            lambda v: setattr(self.canvas, "snap_cen", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
+        )
+        self.chk_snap_per = self._make_icon_btn(
+            "snap_per",
+            self._cad_tip("OSNAP: Perpendicular (PER)", "", "Snap perpendicular from the previous picked point onto any line or grid axis."),
+            lambda v: setattr(self.canvas, "snap_per", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
+        )
         self.chk_snap_axis = self._make_icon_btn(
             "snap_axis",
-            self._cad_tip("OSNAP: Grid Axis (AXIS)", "", "Snap along grid axis lines and sheet borders."),
+            self._cad_tip("OSNAP: Grid Axis (GRID/AXIS)", "", "Snap along continuous construction grid axes (even across dash gaps)."),
             lambda v: setattr(self.canvas, "snap_axis", v),
+            checkable=True,
+            checked=True,
+            obj_name="IconToggleBlue",
+        )
+        self.chk_snap_nea = self._make_icon_btn(
+            "snap_nea",
+            self._cad_tip("OSNAP: Nearest (NEA)", "", "Snap to the nearest point along any vector line or wall edge."),
+            lambda v: setattr(self.canvas, "snap_nea", v),
             checkable=True,
             checked=True,
             obj_name="IconToggleBlue",
         )
         tb.addWidget(
             self._make_tool_tray(
-                self.chk_osnap, self.chk_snap_int, self.chk_snap_end, self.chk_snap_mid, self.chk_snap_axis
+                self.chk_osnap,
+                self.chk_snap_int,
+                self.chk_snap_end,
+                self.chk_snap_mid,
+                self.chk_snap_cen,
+                self.chk_snap_per,
+                self.chk_snap_axis,
+                self.chk_snap_nea,
             )
         )
 
@@ -2779,6 +2810,7 @@ class MainWindow(QMainWindow):
             layer.page_height_pt = h_pt
             stem = os.path.splitext(layer.base_name)[0]
             layer.layer_name = f"{stem} [P.{p_idx + 1}]"
+            self.canvas._layer_images.pop(layer.id, None)
             self.canvas.rebuild_layer_image(layer)
             self.canvas.sync_anchored_dimensions()
             self.layer_panel.rebuild(self.layers, self.active_layer_id, self._layer_dim_counts())
