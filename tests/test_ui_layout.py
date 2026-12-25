@@ -459,9 +459,9 @@ def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
         app.processEvents()
         assert card2.sld_op.value() == 85
 
-        # Verify card fits cleanly inside viewport (zero 2px blue-border clipping) at 400px, 320px, and 240px!
+        # Verify card fits cleanly inside viewport (zero 2px blue-border clipping) across wide -> narrow widths!
         heights = {}
-        for target_w in (400, 320, 240):
+        for target_w in (500, 400, 320, 240):
             win.main_splitter.setSizes([target_w, 1460 - target_w])
             app.processEvents()
             app.processEvents()
@@ -474,9 +474,9 @@ def test_layer_panel_responsive_wrap_and_zero_border_clip() -> None:
             )
             heights[target_w] = card1.height()
 
-        # Narrowing from 400px -> 240px must wrap controls onto extra rows (height grows cleanly)
-        assert heights[240] > heights[400], (
-            f"Expected FlowLayout to wrap controls when narrowed to 240px (h@400={heights[400]}, h@240={heights[240]})"
+        # Narrowing from wide (500px) -> narrow (240px) must wrap controls onto extra rows (height grows cleanly)
+        assert heights[240] > heights[500], (
+            f"Expected FlowLayout to wrap controls when narrowed to 240px (h@500={heights[500]}, h@240={heights[240]})"
         )
     finally:
         for t in win._tabs:

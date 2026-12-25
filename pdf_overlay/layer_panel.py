@@ -824,6 +824,7 @@ class LayerPanel(QWidget):
             self.container.setFixedWidth(vw)
             for card in self._cards.values():
                 card.updateGeometry()
+            self.cards_layout.invalidate()
             self.cards_layout.activate()
 
     def showEvent(self, event) -> None:
