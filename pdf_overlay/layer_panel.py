@@ -304,7 +304,7 @@ class LayerCardWidget(QFrame):
         self.spn_rot.setDecimals(1)
         self.spn_rot.setSingleStep(90.0)
         self.spn_rot.setValue(layer.rotation_deg)
-        self.spn_rot.setFixedWidth(52)
+        self.spn_rot.setFixedWidth(60)
         self.spn_rot.setToolTip("Rotation in degrees (clockwise)")
         self.spn_rot.valueChanged.connect(self._on_rot_changed)
         r3.addWidget(self.spn_rot)
@@ -317,7 +317,7 @@ class LayerCardWidget(QFrame):
         self.spn_op.setSingleStep(10)
         self.spn_op.setSuffix("%")
         self.spn_op.setValue(layer.opacity)
-        self.spn_op.setFixedWidth(56)
+        self.spn_op.setFixedWidth(62)
         self.spn_op.valueChanged.connect(self._on_op_changed)
         r3.addWidget(self.spn_op)
 

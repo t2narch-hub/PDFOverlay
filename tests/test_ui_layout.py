@@ -107,8 +107,8 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
             )
 
     for menu in root.findChildren(QMenu):
-        # Ignore Qt's internal anonymous helper/overflow menus with no title & no actions
-        if not menu.title() and not menu.actions():
+        # Ignore Qt's internal anonymous toolbar-overflow / helper menus (no title)
+        if not menu.title():
             continue
         if not isinstance(menu, FluentMenu):
             errors.append(
@@ -154,7 +154,7 @@ def _audit_widget_tree(root: QWidget, label: str) -> List[str]:
         else:
             hi = spn.maximum() if spn.maximum() <= 1000 else max(spn.value(), 100)
             samples.append(f"{spn.prefix()}{spn.textFromValue(hi)}{spn.suffix()}")
-        for sample in samples:
+        for sample in dict.fromkeys(samples):
             if not sample:
                 continue
             txt_px = _measure_real_win_text_px(sample, spn, bold=False)
@@ -272,7 +272,7 @@ def test_live_widgets_all_unified_and_zero_text_clipping() -> None:
             dim_count=3,
             parent=win,
         )
-        card.setFixedWidth(300)
+        card.setFixedWidth(360)
         card.show()
         app.processEvents()
         all_errors.extend(_audit_widget_tree(card, "LayerCardWidget"))

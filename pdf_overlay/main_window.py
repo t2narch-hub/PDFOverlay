@@ -524,7 +524,7 @@ class CalibrateScaleDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Scale by 2 Points — Calibrate 1:1")
         self.setModal(True)
-        self.setMinimumWidth(470)
+        self.setMinimumWidth(520)
 
         self._dist_sheet_pt = (
             float(dist_sheet_pt)
@@ -621,6 +621,7 @@ class CalibrateScaleDialog(QDialog):
 
         self.btn_exact = QPushButton("Apply Exact")
         self.btn_exact.setDefault(True)
+        self.btn_exact.setMinimumWidth(165)
         self.btn_exact.setStyleSheet(
             "QPushButton { background: #1d4ed8; color: white; font-weight: 600; padding: 5px 12px; border-radius: 5px; border: none; }"
             "QPushButton:hover { background: #1e40af; }"
