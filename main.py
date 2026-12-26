@@ -45,15 +45,46 @@ def apply_crisp_light_palette(app: QApplication) -> None:
     app.setPalette(pal)
 
 
+def _set_windows_app_id() -> None:
+    """Assign an explicit Windows AppUserModelID so Taskbar always shows PDFOverlay's own icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("t2narch.PDFOverlay.App")
+    except Exception:
+        pass
+
+
 def load_app_icon() -> QIcon:
-    for rel in (os.path.join("assets", "app_icon.ico"), os.path.join("assets", "app_icon.png")):
-        p = resource_path(rel)
-        if os.path.exists(p):
-            return QIcon(p)
+    """Build a crisp multi-resolution QIcon from app_icon.png (PNG is built into QtGui, avoiding qico.dll misses)."""
+    from PySide6.QtGui import QPixmap
+
+    png_path = resource_path(os.path.join("assets", "app_icon.png"))
+    if os.path.exists(png_path):
+        base = QPixmap(png_path)
+        if not base.isNull():
+            icon = QIcon()
+            for sz in (16, 24, 32, 48, 64, 128, 256):
+                icon.addPixmap(
+                    base.scaled(
+                        sz,
+                        sz,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            return icon
+
+    ico_path = resource_path(os.path.join("assets", "app_icon.ico"))
+    if os.path.exists(ico_path):
+        return QIcon(ico_path)
     return QIcon()
 
 
 def main() -> int:
+    _set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("PDF Architectural Drawing Overlay Tool")
     app.setStyle("Fusion")
