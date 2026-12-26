@@ -2486,13 +2486,24 @@ class MainWindow(QMainWindow):
                 self._ribbon_dim_tick_slot.addWidget(self.cmb_dim_tick)
                 self._ribbon_dim_unit_slot.addWidget(self.cmb_dim_unit)
 
+                self._dim_fs_ico.setFixedWidth(18)
+                self._dim_fs_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._dim_lw_ico.setFixedWidth(18)
+                self._dim_lw_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._btn_clr_dims.setFixedSize(18, 24)
+                self._btn_clr_dims.setIconSize(QSize(15, 15))
+                self._btn_clr_dims.setStyleSheet(
+                    "QToolButton { background: transparent; border: none; border-radius: 4px; padding: 0; }"
+                    "QToolButton:hover { background: #fee2e2; }"
+                )
+
                 self._ribbon_dim_fs_slot.addWidget(self._dim_fs_ico)
                 self._ribbon_dim_fs_slot.addWidget(self.spn_dim_fs)
                 self._ribbon_dim_lw_slot.addWidget(self._dim_lw_ico)
                 self._ribbon_dim_lw_slot.addWidget(self.spn_dim_lw)
-                self._ribbon_dim_color_slot.addWidget(self.btn_dim_color)
+                self._ribbon_dim_color_slot.setSpacing(3)
                 self._ribbon_dim_color_slot.addWidget(self._btn_clr_dims)
-                self._ribbon_dim_color_slot.addStretch(1)
+                self._ribbon_dim_color_slot.addWidget(self.btn_dim_color)
 
                 # Pre-size ribbon height before showing to avoid a secondary 106px -> 117px bounce
                 strip_w = self._full_ribbon_strip.sizeHint().width()
@@ -2511,6 +2522,11 @@ class MainWindow(QMainWindow):
                 self._compact_export_combo_lay.addWidget(self.cmb_blend)
 
                 # Restore shared Dim Style controls into Compact CAD Toolbar
+                self._dim_fs_ico.setFixedWidth(16)
+                self._dim_lw_ico.setFixedWidth(16)
+                self._btn_clr_dims.setFixedSize(24, 24)
+                self._btn_clr_dims.setIconSize(QSize(17, 17))
+                self._btn_clr_dims.setStyleSheet("")
                 self.cmb_dim_scale.setFixedWidth(96)
                 self.cmb_dim_unit.setFixedWidth(68)
                 self.cmb_dim_tick.setFixedWidth(96)
@@ -2526,6 +2542,8 @@ class MainWindow(QMainWindow):
                     self._btn_clr_dims,
                 ):
                     self._compact_dim_lay.addWidget(w)
+
+            self._update_dim_color_btn()
 
             self._tb_primary.setVisible(not is_ribbon)
             self._tb_cad.setVisible(not is_ribbon)
@@ -3983,9 +4001,31 @@ class MainWindow(QMainWindow):
         self.canvas.update()
 
     def _update_dim_color_btn(self) -> None:
-        self.btn_dim_color.setStyleSheet(
-            f"QPushButton {{ background: {self.canvas.dim_color}; border: 1px solid #475569; border-radius: 5px; padding: 0; }}"
-        )
+        if getattr(self, "_toolbar_mode", "compact") == "ribbon":
+            pm = QPixmap(12, 12)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setBrush(QColor(self.canvas.dim_color))
+            p.setPen(QPen(QColor(15, 23, 42, 70), 1.0))
+            p.drawRoundedRect(1, 1, 10, 10, 2.5, 2.5)
+            p.end()
+            self.btn_dim_color.setIcon(QIcon(pm))
+            self.btn_dim_color.setIconSize(QSize(12, 12))
+            self.btn_dim_color.setText("Color")
+            self.btn_dim_color.setFixedSize(76, 24)
+            self.btn_dim_color.setStyleSheet(
+                "QPushButton { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; "
+                "border-radius: 5px; padding: 0 6px; font-size: 12px; font-weight: 500; text-align: left; }"
+                "QPushButton:hover { background: #f8fafc; border-color: #94a3b8; }"
+            )
+        else:
+            self.btn_dim_color.setIcon(QIcon())
+            self.btn_dim_color.setText("")
+            self.btn_dim_color.setFixedSize(24, 24)
+            self.btn_dim_color.setStyleSheet(
+                f"QPushButton {{ background: {self.canvas.dim_color}; border: 1px solid #475569; border-radius: 5px; padding: 0; }}"
+            )
 
     def _pick_dim_color(self) -> None:
         col = QColorDialog.getColor(QColor(self.canvas.dim_color), self, "Select Measurement Color")
